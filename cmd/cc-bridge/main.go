@@ -1,0 +1,431 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/52llm/cc-bridge/internal/config"
+	"github.com/52llm/cc-bridge/internal/core"
+	"github.com/52llm/cc-bridge/internal/harness"
+	"github.com/52llm/cc-bridge/internal/im"
+	"github.com/52llm/cc-bridge/internal/store"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch sub {
+	case "daemon":
+		err = runDaemon(args)
+	case "send":
+		err = runSend(args)
+	case "cron":
+		err = runCron(args)
+	case "doctor":
+		err = runDoctor(args)
+	case "-h", "--help", "help":
+		printUsage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", sub)
+		printUsage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cc-bridge %s error: %v\n", sub, err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Print(`cc-bridge - Minimal IM-to-Harness Bridge (Codex app-server / Claude Code)
+
+Usage:
+  cc-bridge daemon --config <config.toml>
+  cc-bridge send [--session <im_key>] [--title <t>] [--text <md>] [--image <path>] [--file <path>]
+  cc-bridge cron <list|add|del|pause|resume|run> [flags]
+  cc-bridge doctor --config <config.toml> [--sync-skills] [--check-ws]
+`)
+}
+
+func runDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config.toml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	feishu, err := im.NewFeishuPlatform(cfg.IM.Feishu)
+	if err != nil {
+		return err
+	}
+
+	eng, err := core.NewEngine(cfg, st, feishu)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		log.Printf("[daemon] received signal %v, initiating graceful shutdown...", sig)
+		cancel()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer shutCancel()
+		eng.Shutdown(shutCtx)
+		os.Exit(0)
+	}()
+
+	log.Printf("[daemon] starting bridge data_dir=%s default_ws=%s default_agent=%s",
+		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent)
+	return eng.Start(ctx)
+}
+
+func runSend(args []string) error {
+	fs := flag.NewFlagSet("send", flag.ExitOnError)
+	sock := fs.String("sock", os.Getenv("CC_BRIDGE_SOCK"), "unix socket path")
+	sessionKey := fs.String("session", os.Getenv("CC_BRIDGE_SESSION_KEY"), "target IM session key")
+	title := fs.String("title", "", "optional card title")
+	text := fs.String("text", "", "optional markdown text")
+	imagePath := fs.String("image", "", "path to image file to upload")
+	filePath := fs.String("file", "", "path to file to upload")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *sessionKey == "" {
+		return fmt.Errorf("--session or CC_BRIDGE_SESSION_KEY is required")
+	}
+	if *text == "" && *imagePath == "" && *filePath == "" {
+		return fmt.Errorf("at least one of --text, --image, or --file must be specified")
+	}
+	absOrEmpty := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return p
+		}
+		return abs
+	}
+
+	payload := core.IPCSendReq{
+		SessionKey: *sessionKey,
+		Title:      *title,
+		Text:       *text,
+		ImagePath:  absOrEmpty(*imagePath),
+		FilePath:   absOrEmpty(*filePath),
+	}
+	_, err := ipcRequest(*sock, http.MethodPost, "/v1/send", payload)
+	if err != nil {
+		return err
+	}
+	fmt.Println("ok")
+	return nil
+}
+
+func runCron(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("cron subcommand required: list | add | del | pause | resume | run")
+	}
+	sub := args[0]
+	rest := args[1:]
+	sockDefault := os.Getenv("CC_BRIDGE_SOCK")
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("cron list", flag.ExitOnError)
+		sock := fs.String("sock", sockDefault, "unix socket path")
+		_ = fs.Parse(rest)
+		body, err := ipcRequest(*sock, http.MethodGet, "/v1/cron/list", nil)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(body))
+		return nil
+
+	case "add":
+		fs := flag.NewFlagSet("cron add", flag.ExitOnError)
+		sock := fs.String("sock", sockDefault, "unix socket path")
+		name := fs.String("name", "", "job name")
+		expr := fs.String("expr", "", "5-field cron expression")
+		tz := fs.String("tz", "Asia/Shanghai", "timezone")
+		ws := fs.String("ws", os.Getenv("CC_BRIDGE_WORKSPACE"), "workspace name")
+		agent := fs.String("agent", "", "codex | claude")
+		prompt := fs.String("prompt", "", "prompt to execute")
+		session := fs.String("session", os.Getenv("CC_BRIDGE_SESSION_KEY"), "target IM session key")
+		_ = fs.Parse(rest)
+		body, err := ipcRequest(*sock, http.MethodPost, "/v1/cron/add", core.IPCCronAddReq{
+			Name:        *name,
+			Expr:        *expr,
+			Timezone:    *tz,
+			Workspace:   *ws,
+			Agent:       *agent,
+			Prompt:      *prompt,
+			TargetIMKey: *session,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(body))
+		return nil
+
+	case "del", "delete":
+		fs := flag.NewFlagSet("cron del", flag.ExitOnError)
+		sock := fs.String("sock", sockDefault, "unix socket path")
+		id := fs.String("id", "", "job id")
+		_ = fs.Parse(rest)
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		body, err := ipcRequest(*sock, http.MethodPost, "/v1/cron/delete", map[string]string{"id": *id})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(body))
+		return nil
+
+	case "pause", "resume":
+		fs := flag.NewFlagSet("cron "+sub, flag.ExitOnError)
+		sock := fs.String("sock", sockDefault, "unix socket path")
+		id := fs.String("id", "", "job id")
+		_ = fs.Parse(rest)
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		body, err := ipcRequest(*sock, http.MethodPost, "/v1/cron/toggle", map[string]any{
+			"id":      *id,
+			"enabled": sub == "resume",
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(body))
+		return nil
+
+	case "run":
+		fs := flag.NewFlagSet("cron run", flag.ExitOnError)
+		sock := fs.String("sock", sockDefault, "unix socket path")
+		id := fs.String("id", "", "job id")
+		_ = fs.Parse(rest)
+		if *id == "" && fs.NArg() > 0 {
+			*id = fs.Arg(0)
+		}
+		body, err := ipcRequest(*sock, http.MethodPost, "/v1/cron/run", map[string]string{"id": *id})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(body))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown cron subcommand: %s", sub)
+	}
+}
+
+func runDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config.toml")
+	syncSkills := fs.Bool("sync-skills", false, "sync global skills symlinks to ~/.codex/skills and ~/.claude/skills")
+	checkWS := fs.Bool("check-ws", true, "inspect workspace AGENTS.md / CLAUDE.md / skills alignment")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[OK] config loaded: %s\n", *cfgPath)
+	fmt.Printf("     data_dir=%s default_ws=%s default_agent=%s profiles=%d workspaces=%d\n",
+		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent, len(cfg.Profiles), len(cfg.Workspaces))
+
+	if p, err := harness.CheckBinary(cfg.Codex.Bin); err == nil {
+		fmt.Printf("[OK] codex binary: %s\n", p)
+	} else {
+		fmt.Printf("[WARN] codex binary not found (%s): %v\n", cfg.Codex.Bin, err)
+	}
+	codexHome := cfg.Codex.CodexHome
+	if codexHome == "" {
+		if v := os.Getenv("CODEX_HOME"); v != "" {
+			codexHome = v
+		} else {
+			codexHome = config.ExpandPath("~/.codex")
+		}
+	}
+	fmt.Printf("[CFG] codex home: %s\n", codexHome)
+	checkExists("config.toml", filepath.Join(codexHome, "config.toml"))
+	checkExists("auth.json", filepath.Join(codexHome, "auth.json"))
+
+	if p, err := harness.CheckBinary(cfg.Claude.Bin); err == nil {
+		fmt.Printf("[OK] claude binary: %s\n", p)
+	} else {
+		fmt.Printf("[INFO] claude binary not found (%s, optional backup)\n", cfg.Claude.Bin)
+	}
+	claudeDir := cfg.Claude.ConfigDir
+	if claudeDir == "" {
+		if v := os.Getenv("CLAUDE_CONFIG_DIR"); v != "" {
+			claudeDir = v
+		} else {
+			claudeDir = config.ExpandPath("~/.claude")
+		}
+	}
+	fmt.Printf("[CFG] claude dir: %s\n", claudeDir)
+	checkExists("settings.json", filepath.Join(claudeDir, "settings.json"))
+
+	if *checkWS {
+		for name, ws := range cfg.Workspaces {
+			agentsMD := filepath.Join(ws.Path, "AGENTS.md")
+			claudeMD := filepath.Join(ws.Path, "CLAUDE.md")
+			agentsSkills := filepath.Join(ws.Path, ".agents", "skills")
+			claudeSkills := filepath.Join(ws.Path, ".claude", "skills")
+			fmt.Printf("[WS] %s (%s)\n", name, ws.Path)
+			checkExists("AGENTS.md", agentsMD)
+			checkExists("CLAUDE.md", claudeMD)
+			checkExists(".agents/skills", agentsSkills)
+			checkExists(".claude/skills", claudeSkills)
+		}
+	}
+
+	if *syncSkills {
+		if err := syncGlobalSkills(cfg.Bridge.GlobalSkillsDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkExists(label, path string) {
+	if _, err := os.Lstat(path); err == nil {
+		fmt.Printf("     [OK]   %s\n", label)
+	} else {
+		fmt.Printf("     [MISS] %s (%s)\n", label, path)
+	}
+}
+
+func syncGlobalSkills(srcDir string) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			fmt.Printf("[INFO] global skills dir does not exist yet: %s\n", srcDir)
+			return nil
+		}
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	targets := []string{
+		filepath.Join(home, ".codex", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+	}
+	for _, tdir := range targets {
+		if err := os.MkdirAll(tdir, 0o755); err != nil {
+			return err
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+				continue
+			}
+			src := filepath.Join(srcDir, ent.Name())
+			dst := filepath.Join(tdir, ent.Name())
+			if fi, err := os.Lstat(dst); err == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					_ = os.Remove(dst)
+				} else {
+					fmt.Printf("[WARN] skipping non-symlink existing dir: %s\n", dst)
+					continue
+				}
+			}
+			if err := os.Symlink(src, dst); err != nil {
+				return fmt.Errorf("symlink %s -> %s: %w", dst, src, err)
+			}
+			fmt.Printf("[SYNC] %s -> %s\n", dst, src)
+		}
+	}
+	return nil
+}
+
+func ipcRequest(sockPath, method, path string, payload any) ([]byte, error) {
+	if sockPath == "" {
+		sockPath = config.ExpandPath("~/.cc-bridge/cc-bridge.sock")
+	}
+	client := &http.Client{
+		Timeout: 35 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	var bodyReader io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, "http://unix"+path, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if tok := os.Getenv("CC_BRIDGE_TOKEN"); tok != "" {
+		req.Header.Set("X-CC-Bridge-Token", tok)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return raw, nil
+}
+
+func defaultConfigPath() string {
+	if p := os.Getenv("CC_BRIDGE_CONFIG"); p != "" {
+		return p
+	}
+	return "config.toml"
+}

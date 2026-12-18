@@ -1,0 +1,626 @@
+package im
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	lark "github.com/larksuite/oapi-sdk-go/v3"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
+	"github.com/52llm/cc-bridge/internal/config"
+	"github.com/52llm/cc-bridge/internal/types"
+)
+
+var mentionRe = regexp.MustCompile(`@_user_\d+\s*`)
+
+type FeishuPlatform struct {
+	cfg    config.FeishuConfig
+	client *lark.Client
+
+	seenMu  sync.Mutex
+	seenMap map[string]struct{}
+	seenQ   []string
+}
+
+func NewFeishuPlatform(cfg config.FeishuConfig) (*FeishuPlatform, error) {
+	if strings.TrimSpace(cfg.AppID) == "" || strings.TrimSpace(cfg.AppSecret) == "" {
+		return nil, fmt.Errorf("feishu app_id / app_secret is empty")
+	}
+	cli := lark.NewClient(cfg.AppID, cfg.AppSecret)
+	return &FeishuPlatform{
+		cfg:     cfg,
+		client:  cli,
+		seenMap: make(map[string]struct{}, 2048),
+		seenQ:   make([]string, 0, 2048),
+	}, nil
+}
+
+func (f *FeishuPlatform) Name() string { return "feishu" }
+
+func (f *FeishuPlatform) dedup(msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	f.seenMu.Lock()
+	defer f.seenMu.Unlock()
+	if _, exists := f.seenMap[msgID]; exists {
+		return false
+	}
+	f.seenMap[msgID] = struct{}{}
+	f.seenQ = append(f.seenQ, msgID)
+	if len(f.seenQ) > 2000 {
+		oldest := f.seenQ[0]
+		f.seenQ = f.seenQ[1:]
+		delete(f.seenMap, oldest)
+	}
+	return true
+}
+
+func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard CardActionHandler) error {
+	handler := dispatcher.NewEventDispatcher("", "").
+		OnP2MessageReceiveV1(func(_ context.Context, event *larkim.P2MessageReceiveV1) error {
+			if event == nil || event.Event == nil || event.Event.Message == nil || event.Event.Sender == nil {
+				return nil
+			}
+			sender := event.Event.Sender
+			if sender.SenderType != nil && *sender.SenderType == "app" {
+				return nil
+			}
+			msg := event.Event.Message
+			msgID := strPtr(msg.MessageId)
+			if !f.dedup(msgID) {
+				return nil
+			}
+			chatType := strPtr(msg.ChatType)
+			if chatType == "" {
+				chatType = "p2p"
+			}
+			mentioned := len(msg.Mentions) > 0
+			if chatType != "p2p" && f.cfg.RequireMentionInGroup && !mentioned {
+				return nil
+			}
+
+			var senderID string
+			if sender.SenderId != nil {
+				senderID = strPtr(sender.SenderId.OpenId)
+			}
+			text, atts := parseFeishuContent(strPtr(msg.MessageType), strPtr(msg.Content))
+			cleanText := strings.TrimSpace(mentionRe.ReplaceAllString(text, ""))
+			if cleanText == "" && len(atts) == 0 {
+				return nil
+			}
+
+			in := types.InboundMsg{
+				Platform:    "feishu",
+				MessageID:   msgID,
+				ChatID:      strPtr(msg.ChatId),
+				ChatType:    chatType,
+				ThreadID:    strPtr(msg.RootId),
+				ParentID:    strPtr(msg.ParentId),
+				SenderID:    senderID,
+				Text:        cleanText,
+				Mentioned:   mentioned,
+				Attachments: atts,
+				ReceivedAt:  time.Now(),
+			}
+			// Dispatch asynchronously so WS event loop never stalls.
+			go onMsg(in)
+			return nil
+		}).
+		OnP2CardActionTrigger(func(cctx context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+			resp := &callback.CardActionTriggerResponse{}
+			if onCard == nil || event == nil || event.Event == nil || event.Event.Action == nil || event.Event.Operator == nil {
+				resp.Toast = &callback.Toast{Type: "error", Content: "无效的卡片回调事件"}
+				return resp, nil
+			}
+			act := types.CardAction{
+				Platform: "feishu",
+				Operator: event.Event.Operator.OpenID,
+				Value:    event.Event.Action.Value,
+			}
+			if event.Event.Context != nil {
+				act.ChatID = event.Event.Context.OpenChatID
+				act.MessageID = event.Event.Context.OpenMessageID
+			}
+			res, err := onCard(cctx, act)
+			if err != nil {
+				resp.Toast = &callback.Toast{Type: "error", Content: err.Error()}
+				return resp, nil
+			}
+			if res != nil {
+				if res.ToastContent != "" {
+					tType := res.ToastType
+					if tType == "" {
+						tType = "info"
+					}
+					resp.Toast = &callback.Toast{Type: tType, Content: res.ToastContent}
+				}
+				if res.Card != nil {
+					resp.Card = &callback.Card{Type: "raw", Data: res.Card}
+				}
+			}
+			return resp, nil
+		})
+
+	backoff := 2 * time.Second
+	const maxBackoff = 30 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		wsClient := larkws.NewClient(
+			f.cfg.AppID,
+			f.cfg.AppSecret,
+			larkws.WithEventHandler(handler),
+			larkws.WithLogLevel(larkcore.LogLevelInfo),
+			larkws.WithAutoReconnect(true),
+			larkws.WithOnReady(func() {
+				backoff = 2 * time.Second
+				log.Printf("[feishu] WS connection ready")
+			}),
+			larkws.WithOnReconnecting(func() {
+				log.Printf("[feishu] WS connection dropped, SDK auto-reconnecting...")
+			}),
+			larkws.WithOnReconnected(func() {
+				backoff = 2 * time.Second
+				log.Printf("[feishu] WS reconnected successfully")
+			}),
+			larkws.WithOnDisconnected(func() {
+				log.Printf("[feishu] WS disconnected")
+			}),
+			larkws.WithOnError(func(err error) {
+				log.Printf("[feishu] WS error: %v", err)
+			}),
+		)
+
+		log.Printf("[feishu] starting official WS long-connection client")
+		err := wsClient.Start(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[feishu] WS client exited unexpectedly (%v); recreating client in %s...", err, backoff)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg types.OutboundMsg) (string, error) {
+	card := msg.RawCard
+	if card == nil {
+		card = BuildMarkdownCard(msg.Title, msg.Markdown, msg.Template)
+	}
+	cardJSON, err := json.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+
+	if target.ReplyToID != "" {
+		req := larkim.NewReplyMessageReqBuilder().
+			MessageId(target.ReplyToID).
+			Body(larkim.NewReplyMessageReqBodyBuilder().
+				MsgType(larkim.MsgTypeInteractive).
+				Content(string(cardJSON)).
+				Build()).
+			Build()
+		resp, err := f.client.Im.Message.Reply(ctx, req)
+		if err != nil {
+			return "", fmt.Errorf("feishu reply card: %w", err)
+		}
+		if !resp.Success() {
+			return "", fmt.Errorf("feishu reply card failed code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		if resp.Data != nil {
+			return strPtr(resp.Data.MessageId), nil
+		}
+		return "", nil
+	}
+
+	receiveID := target.ChatID
+	receiveType := "chat_id"
+	if strings.HasPrefix(receiveID, "ou_") {
+		receiveType = "open_id"
+	}
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(receiveType).
+		Body(larkim.NewCreateMessageReqBodyBuilder().
+			ReceiveId(receiveID).
+			MsgType(larkim.MsgTypeInteractive).
+			Content(string(cardJSON)).
+			Build()).
+		Build()
+	resp, err := f.client.Im.Message.Create(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("feishu create card: %w", err)
+	}
+	if !resp.Success() {
+		return "", fmt.Errorf("feishu create card failed code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	if resp.Data != nil {
+		return strPtr(resp.Data.MessageId), nil
+	}
+	return "", nil
+}
+
+func (f *FeishuPlatform) Update(ctx context.Context, msgID string, msg types.OutboundMsg) error {
+	if msgID == "" {
+		return nil
+	}
+	card := msg.RawCard
+	if card == nil {
+		card = BuildMarkdownCard(msg.Title, msg.Markdown, msg.Template)
+	}
+	cardJSON, err := json.Marshal(card)
+	if err != nil {
+		return err
+	}
+	req := larkim.NewPatchMessageReqBuilder().
+		MessageId(msgID).
+		Body(larkim.NewPatchMessageReqBodyBuilder().
+			Content(string(cardJSON)).
+			Build()).
+		Build()
+	resp, err := f.client.Im.Message.Patch(ctx, req)
+	if err != nil {
+		return fmt.Errorf("feishu patch card: %w", err)
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu patch card failed code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+func (f *FeishuPlatform) Ack(ctx context.Context, msgID string) error {
+	if msgID == "" || f.cfg.AckEmoji == "" {
+		return nil
+	}
+	req := larkim.NewCreateMessageReactionReqBuilder().
+		MessageId(msgID).
+		Body(larkim.NewCreateMessageReactionReqBodyBuilder().
+			ReactionType(larkim.NewEmojiBuilder().EmojiType(f.cfg.AckEmoji).Build()).
+			Build()).
+		Build()
+	resp, err := f.client.Im.MessageReaction.Create(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu ack reaction failed code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+func (f *FeishuPlatform) GetMessageText(ctx context.Context, msgID string) (string, error) {
+	if msgID == "" {
+		return "", nil
+	}
+	req := larkim.NewGetMessageReqBuilder().MessageId(msgID).Build()
+	resp, err := f.client.Im.Message.Get(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	if !resp.Success() || resp.Data == nil || len(resp.Data.Items) == 0 {
+		return "", nil
+	}
+	item := resp.Data.Items[0]
+	if item.Body == nil {
+		return "", nil
+	}
+	txt, _ := parseFeishuContent(strPtr(item.MsgType), strPtr(item.Body.Content))
+	return strings.TrimSpace(txt), nil
+}
+
+func (f *FeishuPlatform) Download(ctx context.Context, msgID string, att types.Attachment, destDir string) (string, error) {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", err
+	}
+	resType := "file"
+	name := filepath.Base(att.Name)
+	if att.IsImage {
+		resType = "image"
+		if name == "" || name == "." {
+			name = att.Key + ".png"
+		}
+	} else if name == "" || name == "." {
+		name = att.Key
+	}
+
+	req := larkim.NewGetMessageResourceReqBuilder().
+		MessageId(msgID).
+		FileKey(att.Key).
+		Type(resType).
+		Build()
+	resp, err := f.client.Im.MessageResource.Get(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("feishu download resource: %w", err)
+	}
+	if !resp.Success() {
+		return "", fmt.Errorf("feishu download resource failed code=%d msg=%s", resp.Code, resp.Msg)
+	}
+
+	destPath := filepath.Join(destDir, name)
+	out, err := os.Create(destPath)
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, resp.File); err != nil {
+		return "", err
+	}
+	return destPath, nil
+}
+
+func (f *FeishuPlatform) Upload(ctx context.Context, target types.Target, filePath string, isImage bool) error {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", filePath, err)
+	}
+	defer file.Close()
+
+	var msgType string
+	var content string
+	if isImage {
+		req := larkim.NewCreateImageReqBuilder().
+			Body(larkim.NewCreateImageReqBodyBuilder().
+				ImageType("message").
+				Image(file).
+				Build()).
+			Build()
+		resp, err := f.client.Im.Image.Create(ctx, req)
+		if err != nil {
+			return fmt.Errorf("feishu upload image: %w", err)
+		}
+		if !resp.Success() || resp.Data == nil {
+			return fmt.Errorf("feishu upload image failed code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		msgType = larkim.MsgTypeImage
+		b, _ := json.Marshal(map[string]string{"image_key": strPtr(resp.Data.ImageKey)})
+		content = string(b)
+	} else {
+		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(filePath)), ".")
+		ft := mapFeishuFileType(ext)
+		req := larkim.NewCreateFileReqBuilder().
+			Body(larkim.NewCreateFileReqBodyBuilder().
+				FileType(ft).
+				FileName(filepath.Base(filePath)).
+				File(file).
+				Build()).
+			Build()
+		resp, err := f.client.Im.File.Create(ctx, req)
+		if err != nil {
+			return fmt.Errorf("feishu upload file: %w", err)
+		}
+		if !resp.Success() || resp.Data == nil {
+			return fmt.Errorf("feishu upload file failed code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		msgType = larkim.MsgTypeFile
+		b, _ := json.Marshal(map[string]string{"file_key": strPtr(resp.Data.FileKey)})
+		content = string(b)
+	}
+
+	if target.ReplyToID != "" {
+		req := larkim.NewReplyMessageReqBuilder().
+			MessageId(target.ReplyToID).
+			Body(larkim.NewReplyMessageReqBodyBuilder().
+				MsgType(msgType).
+				Content(content).
+				Build()).
+			Build()
+		resp, err := f.client.Im.Message.Reply(ctx, req)
+		if err != nil {
+			return err
+		}
+		if !resp.Success() {
+			return fmt.Errorf("feishu reply attachment failed code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		return nil
+	}
+
+	receiveID := target.ChatID
+	receiveType := "chat_id"
+	if strings.HasPrefix(receiveID, "ou_") {
+		receiveType = "open_id"
+	}
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(receiveType).
+		Body(larkim.NewCreateMessageReqBodyBuilder().
+			ReceiveId(receiveID).
+			MsgType(msgType).
+			Content(content).
+			Build()).
+		Build()
+	resp, err := f.client.Im.Message.Create(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu send attachment failed code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+// BuildMarkdownCard constructs a clean Feishu Card 2.0 payload.
+func BuildMarkdownCard(title, markdown, template string) map[string]any {
+	if template == "" {
+		template = "blue"
+	}
+	// Keep within Feishu interactive card payload safety limit (~28KB).
+	const maxRunes = 12000
+	runes := []rune(markdown)
+	if len(runes) > maxRunes {
+		markdown = string(runes[:maxRunes]) + "\n\n> ⚠️ 内容较长已截断显示，如需完整明细可让助手导出文件发送。"
+	}
+	if strings.TrimSpace(markdown) == "" {
+		markdown = "…"
+	}
+	card := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{
+			"wide_screen_mode": true,
+			"update_multi":     true,
+		},
+		"body": map[string]any{
+			"elements": []map[string]any{
+				{
+					"tag":     "markdown",
+					"content": markdown,
+				},
+			},
+		},
+	}
+	if title != "" {
+		card["header"] = map[string]any{
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": title,
+			},
+			"template": template,
+		}
+	}
+	return card
+}
+
+func parseFeishuContent(msgType, raw string) (string, []types.Attachment) {
+	var data map[string]any
+	if err := json.Unmarshal([]byte(raw), &data); err != nil {
+		return raw, nil
+	}
+	switch msgType {
+	case "text":
+		t, _ := data["text"].(string)
+		return t, nil
+	case "image":
+		k, _ := data["image_key"].(string)
+		var atts []types.Attachment
+		if k != "" {
+			atts = append(atts, types.Attachment{Key: k, Name: k + ".png", IsImage: true})
+		}
+		return "[用户发送了一张图片]", atts
+	case "file":
+		k, _ := data["file_key"].(string)
+		n, _ := data["file_name"].(string)
+		if n == "" {
+			n = "attachment"
+		}
+		var atts []types.Attachment
+		if k != "" {
+			atts = append(atts, types.Attachment{Key: k, Name: n, IsImage: false})
+		}
+		return fmt.Sprintf("[用户发送了文件: %s]", n), atts
+	case "post":
+		var parts []string
+		var atts []types.Attachment
+		if title, _ := data["title"].(string); title != "" {
+			parts = append(parts, title)
+		}
+		if content, ok := data["content"].([]any); ok {
+			for _, p := range content {
+				row, ok := p.([]any)
+				if !ok {
+					continue
+				}
+				var line strings.Builder
+				for _, elem := range row {
+					m, ok := elem.(map[string]any)
+					if !ok {
+						continue
+					}
+					tag, _ := m["tag"].(string)
+					switch tag {
+					case "text":
+						if s, _ := m["text"].(string); s != "" {
+							line.WriteString(s)
+						}
+					case "a":
+						t, _ := m["text"].(string)
+						h, _ := m["href"].(string)
+						line.WriteString(fmt.Sprintf("%s (%s)", t, h))
+					case "img":
+						if k, _ := m["image_key"].(string); k != "" {
+							atts = append(atts, types.Attachment{Key: k, Name: k + ".png", IsImage: true})
+						}
+					}
+				}
+				if line.Len() > 0 {
+					parts = append(parts, line.String())
+				}
+			}
+		}
+		return strings.Join(parts, "\n"), atts
+	case "interactive":
+		// Extract readable text when user quotes a bot card.
+		var sb strings.Builder
+		extractTextRecursive(data, &sb)
+		return strings.TrimSpace(sb.String()), nil
+	default:
+		return raw, nil
+	}
+}
+
+func extractTextRecursive(v any, sb *strings.Builder) {
+	switch x := v.(type) {
+	case map[string]any:
+		if c, ok := x["content"].(string); ok && c != "" {
+			sb.WriteString(c)
+			sb.WriteByte('\n')
+		}
+		for k, val := range x {
+			if k == "content" {
+				continue
+			}
+			extractTextRecursive(val, sb)
+		}
+	case []any:
+		for _, item := range x {
+			extractTextRecursive(item, sb)
+		}
+	}
+}
+
+func mapFeishuFileType(ext string) string {
+	switch ext {
+	case "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "mp4", "opus":
+		if ext == "docx" {
+			return "doc"
+		}
+		if ext == "xlsx" {
+			return "xls"
+		}
+		if ext == "pptx" {
+			return "ppt"
+		}
+		return ext
+	default:
+		return "stream"
+	}
+}
+
+func strPtr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}

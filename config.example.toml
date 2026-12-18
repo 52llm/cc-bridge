@@ -1,0 +1,65 @@
+# cc-bridge example configuration (generic, reusable across any project)
+# Copy to ~/.cc-bridge/config.toml (or your project's deploy directory) and customize.
+
+[bridge]
+data_dir = "~/.cc-bridge"
+global_skills_dir = "~/.cc-bridge/skills"
+bot_title = "CC Bridge"
+idle_timeout_sec = 300
+max_timeout_sec = 1800
+max_concurrent_runs = 4
+default_agent = "codex"
+default_workspace = "main"
+steer_on_busy = true
+# Set stream = false to send only the final reply without streaming or tool progress.
+stream = true
+show_tools = true
+card_update_interval_ms = 400
+
+[im.feishu]
+app_id = "${FEISHU_APP_ID}"
+app_secret = "${FEISHU_APP_SECRET}"
+# Personal mode: list your own open_id(s) and omit [profiles.*] below.
+allowed_users = ["${FEISHU_ALLOWED_USER}"]
+require_mention_in_group = true
+ack_emoji = "OnIt"
+
+[codex]
+# Uses standard ~/.codex/ (config.toml + auth.json) by default.
+# Uncomment fields below only when you want cc-bridge to override them.
+bin = "codex"
+# codex_home = "~/.codex"
+# model = ""
+# reasoning_effort = ""
+# openai_base_url = ""
+# api_key = ""
+
+[claude]
+# Uses standard ~/.claude/ (settings.json) by default.
+bin = "claude"
+# config_dir = "~/.claude"
+# model = ""
+
+[workspaces.main]
+group = "work"
+path = "/path/to/your/repo"
+agent = "codex"
+mode = "ws"
+
+# Optional: multi-role execution profiles for shared/team bots
+# [profiles.admin]
+# users = ["ou_admin_open_id"]
+# mode = "ws"
+# codex_network_access = true
+# allowed_commands = ["*"]
+# allow_cron = true
+# allow_card_hook = true
+#
+# [profiles.viewer]
+# default = true
+# mode = "ro"
+# env_allowlist = ["HOME", "PATH", "LANG", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+# lock_workspace = "main"
+# allowed_commands = ["/new", "/cron", "/status", "/stop", "/whoami", "/help"]
+# allow_cron = true
+# allow_card_hook = false
