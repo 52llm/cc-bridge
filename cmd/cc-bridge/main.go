@@ -195,6 +195,7 @@ func runCron(args []string) error {
 			Timezone:    *tz,
 			Workspace:   *ws,
 			Agent:       *agent,
+			OwnerID:     os.Getenv("CC_BRIDGE_SENDER_ID"),
 			Prompt:      *prompt,
 			TargetIMKey: *session,
 		})
@@ -271,8 +272,8 @@ func runDoctor(args []string) error {
 		return err
 	}
 	fmt.Printf("[OK] config loaded: %s\n", *cfgPath)
-	fmt.Printf("     data_dir=%s default_ws=%s default_agent=%s profiles=%d workspaces=%d\n",
-		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent, len(cfg.Profiles), len(cfg.Workspaces))
+	fmt.Printf("     data_dir=%s default_ws=%s default_agent=%s workspaces=%d admin_users=%d\n",
+		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent, len(cfg.Workspaces), len(cfg.IM.Feishu.AdminUsers))
 
 	if p, err := harness.CheckBinary(cfg.Codex.Bin); err == nil {
 		fmt.Printf("[OK] codex binary: %s\n", p)

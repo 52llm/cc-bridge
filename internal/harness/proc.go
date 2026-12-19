@@ -6,48 +6,20 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-
-	"github.com/52llm/cc-bridge/internal/config"
 )
 
-// BuildProfileEnv constructs a clean environment slice honoring profile.EnvAllowlist and InjectEnv.
-func BuildProfileEnv(profile config.ProfileConfig, extra map[string]string) []string {
+// BuildEnv merges the current process environment with extra overrides.
+func BuildEnv(extra map[string]string) []string {
 	merged := make(map[string]string)
-
-	if len(profile.EnvAllowlist) > 0 {
-		allow := make(map[string]struct{}, len(profile.EnvAllowlist))
-		for _, k := range profile.EnvAllowlist {
-			allow[strings.TrimSpace(k)] = struct{}{}
-		}
-		for _, kv := range os.Environ() {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok {
-				continue
-			}
-			if _, permitted := allow[k]; permitted {
-				merged[k] = v
-			}
-		}
-	} else {
-		for _, kv := range os.Environ() {
-			k, v, ok := strings.Cut(kv, "=")
-			if ok {
-				merged[k] = v
-			}
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			merged[k] = v
 		}
 	}
-
-	// Ensure basic PATH exists even under strict allowlist.
 	if merged["PATH"] == "" {
 		merged["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	}
-
-	// Apply profile-mandated environment injections (unforgeable by user prompt).
-	for k, v := range profile.InjectEnv {
-		merged[k] = v
-	}
-
-	// Apply caller-provided runtime vars (e.g. CODEX_HOME, CC_BRIDGE_SOCK, CC_BRIDGE_TOKEN).
 	for k, v := range extra {
 		if v == "" {
 			delete(merged, k)
@@ -69,8 +41,8 @@ func BuildProfileEnv(profile config.ProfileConfig, extra map[string]string) []st
 	return out
 }
 
-// WrapCommandForProfile builds an *exec.Cmd with its own process group (Setpgid: true).
-func WrapCommandForProfile(_ config.ProfileConfig, env []string, workDir string, bin string, args ...string) *exec.Cmd {
+// NewCommand builds an *exec.Cmd with its own process group (Setpgid: true).
+func NewCommand(env []string, workDir string, bin string, args ...string) *exec.Cmd {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = env
 	if workDir != "" {

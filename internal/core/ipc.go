@@ -15,18 +15,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/52llm/cc-bridge/internal/config"
 	"github.com/52llm/cc-bridge/internal/cron"
 	"github.com/52llm/cc-bridge/internal/types"
 )
 
 type IPCServer struct {
-	sockPath      string
-	engine        *Engine
-	server        *http.Server
-	listener      net.Listener
-	profileTokens map[string]string // profileName -> token
-	tokenProfile  map[string]string // token -> profileName
+	sockPath    string
+	engine      *Engine
+	server      *http.Server
+	listener    net.Listener
+	adminToken  string
+	scopedToken string
 }
 
 type IPCSendReq struct {
@@ -43,27 +42,26 @@ type IPCCronAddReq struct {
 	Timezone    string `json:"timezone,omitempty"`
 	Workspace   string `json:"workspace"`
 	Agent       string `json:"agent,omitempty"`
+	OwnerID     string `json:"owner_id,omitempty"`
 	Prompt      string `json:"prompt"`
 	TargetIMKey string `json:"target_im_key"`
 }
 
-func NewIPCServer(sockPath string, engine *Engine, profiles map[string]config.ProfileConfig) (*IPCServer, error) {
-	pTokens := make(map[string]string, len(profiles))
-	tProfile := make(map[string]string, len(profiles))
-	for name := range profiles {
-		tok, err := randomHex(24)
-		if err != nil {
-			return nil, err
-		}
-		pTokens[name] = tok
-		tProfile[tok] = name
+func NewIPCServer(sockPath string, engine *Engine) (*IPCServer, error) {
+	adminTok, err := randomHex(24)
+	if err != nil {
+		return nil, err
+	}
+	scopedTok, err := randomHex(24)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &IPCServer{
-		sockPath:      sockPath,
-		engine:        engine,
-		profileTokens: pTokens,
-		tokenProfile:  tProfile,
+		sockPath:    sockPath,
+		engine:      engine,
+		adminToken:  adminTok,
+		scopedToken: scopedTok,
 	}
 
 	mux := http.NewServeMux()
@@ -81,8 +79,11 @@ func NewIPCServer(sockPath string, engine *Engine, profiles map[string]config.Pr
 	return s, nil
 }
 
-func (s *IPCServer) TokenForProfile(profileName string) string {
-	return s.profileTokens[profileName]
+func (s *IPCServer) TokenFor(isAdmin bool) string {
+	if isAdmin {
+		return s.adminToken
+	}
+	return s.scopedToken
 }
 
 func (s *IPCServer) Start() error {
@@ -120,30 +121,20 @@ func (s *IPCServer) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (s *IPCServer) authenticate(r *http.Request) (config.ProfileConfig, bool) {
+// authenticate validates X-CC-Bridge-Token.
+// Returns (isAdmin, ok). Empty token is permitted for local CLI running under the daemon UID (0600 socket).
+func (s *IPCServer) authenticate(r *http.Request) (bool, bool) {
 	got := strings.TrimSpace(r.Header.Get("X-CC-Bridge-Token"))
 	if got == "" {
-		// Allow local CLI running directly under daemon UID without token (prefer privileged profile).
-		for _, p := range s.engine.cfg.Profiles {
-			if isPrivilegedProfile(p) {
-				return p, true
-			}
-		}
-		for _, p := range s.engine.cfg.Profiles {
-			if p.AllowCron {
-				return p, true
-			}
-		}
-		return config.ProfileConfig{}, false
+		return true, true
 	}
-	for tok, pName := range s.tokenProfile {
-		if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) == 1 {
-			if p, ok := s.engine.cfg.Profiles[pName]; ok {
-				return p, true
-			}
-		}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) == 1 {
+		return true, true
 	}
-	return config.ProfileConfig{}, false
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.scopedToken)) == 1 {
+		return false, true
+	}
+	return false, false
 }
 
 func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +142,7 @@ func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	profile, ok := s.authenticate(r)
+	isAdmin, ok := s.authenticate(r)
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
@@ -167,9 +158,8 @@ func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Non-privileged profiles may only send to chats that currently have an active session owned by that profile.
-	if !isPrivilegedProfile(profile) && !s.engine.IsProfileActiveInSession(profile.Name, req.SessionKey) {
-		writeJSONError(w, http.StatusForbidden, "profile cannot send to inactive or foreign session")
+	if !isAdmin && !s.engine.IsSessionActive(req.SessionKey) {
+		writeJSONError(w, http.StatusForbidden, "scoped token cannot send to inactive or foreign session")
 		return
 	}
 
@@ -211,29 +201,23 @@ func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *IPCServer) requireCronProfile(w http.ResponseWriter, r *http.Request) (config.ProfileConfig, bool) {
-	profile, ok := s.authenticate(r)
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
-		return config.ProfileConfig{}, false
-	}
-	if !profile.AllowCron {
-		writeJSONError(w, http.StatusForbidden, "profile is not permitted to manage cron jobs")
-		return config.ProfileConfig{}, false
-	}
-	return profile, true
-}
-
-func (s *IPCServer) canAccessCronJobIPC(profile config.ProfileConfig, job types.CronJob) bool {
-	if isPrivilegedProfile(profile) {
+func (s *IPCServer) canAccessCronJobIPC(isAdmin bool, job types.CronJob) bool {
+	if isAdmin {
 		return true
 	}
-	return job.Profile == profile.Name && s.engine.IsProfileActiveInSession(profile.Name, job.TargetIMKey)
+	if !s.engine.IsSessionActive(job.TargetIMKey) {
+		return false
+	}
+	if job.OwnerID != "" && s.engine.cfg.IsBridgeAdmin(job.OwnerID) {
+		return false
+	}
+	return true
 }
 
 func (s *IPCServer) handleCronList(w http.ResponseWriter, r *http.Request) {
-	profile, ok := s.requireCronProfile(w, r)
+	isAdmin, ok := s.authenticate(r)
 	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
 	allJobs, err := s.engine.store.ListCronJobs()
@@ -243,7 +227,7 @@ func (s *IPCServer) handleCronList(w http.ResponseWriter, r *http.Request) {
 	}
 	jobs := make([]types.CronJob, 0, len(allJobs))
 	for _, j := range allJobs {
-		if s.canAccessCronJobIPC(profile, j) {
+		if s.canAccessCronJobIPC(isAdmin, j) {
 			jobs = append(jobs, j)
 		}
 	}
@@ -255,8 +239,9 @@ func (s *IPCServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	profile, ok := s.requireCronProfile(w, r)
+	isAdmin, ok := s.authenticate(r)
 	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
 	var req IPCCronAddReq
@@ -268,17 +253,24 @@ func (s *IPCServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "name, expr, prompt, target_im_key are required")
 		return
 	}
-	if !isPrivilegedProfile(profile) && !s.engine.IsProfileActiveInSession(profile.Name, req.TargetIMKey) {
-		writeJSONError(w, http.StatusForbidden, "profile can only create cron jobs for its own active session")
-		return
+
+	ownerID := strings.TrimSpace(req.OwnerID)
+	if !isAdmin {
+		activeSender, active := s.engine.ActiveSessionSender(req.TargetIMKey)
+		if !active {
+			writeJSONError(w, http.StatusForbidden, "scoped token can only create cron jobs for its own active session")
+			return
+		}
+		ownerID = activeSender
 	}
+
 	if err := cron.ValidateExpr(req.Expr); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid cron expr: "+err.Error())
 		return
 	}
 	wsName := req.Workspace
-	if profile.LockWorkspace != "" {
-		wsName = profile.LockWorkspace
+	if !isAdmin {
+		wsName = s.engine.cfg.Bridge.DefaultWorkspace
 	}
 	if wsName == "" {
 		wsName = s.engine.cfg.Bridge.DefaultWorkspace
@@ -298,7 +290,7 @@ func (s *IPCServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		Timezone:    req.Timezone,
 		Workspace:   wsName,
 		Agent:       agent,
-		Profile:     profile.Name,
+		OwnerID:     ownerID,
 		Prompt:      req.Prompt,
 		TargetIMKey: req.TargetIMKey,
 		Enabled:     true,
@@ -316,8 +308,9 @@ func (s *IPCServer) handleCronDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	profile, ok := s.requireCronProfile(w, r)
+	isAdmin, ok := s.authenticate(r)
 	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
 	var req struct {
@@ -336,8 +329,8 @@ func (s *IPCServer) handleCronDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "cron job not found")
 		return
 	}
-	if !s.canAccessCronJobIPC(profile, *job) {
-		writeJSONError(w, http.StatusForbidden, "profile cannot delete foreign cron job")
+	if !s.canAccessCronJobIPC(isAdmin, *job) {
+		writeJSONError(w, http.StatusForbidden, "cannot delete foreign cron job")
 		return
 	}
 	deleted, err := s.engine.store.DeleteCronJob(req.ID)
@@ -354,8 +347,9 @@ func (s *IPCServer) handleCronToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	profile, ok := s.requireCronProfile(w, r)
+	isAdmin, ok := s.authenticate(r)
 	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
 	var req struct {
@@ -375,8 +369,8 @@ func (s *IPCServer) handleCronToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "cron job not found")
 		return
 	}
-	if !s.canAccessCronJobIPC(profile, *job) {
-		writeJSONError(w, http.StatusForbidden, "profile cannot modify foreign cron job")
+	if !s.canAccessCronJobIPC(isAdmin, *job) {
+		writeJSONError(w, http.StatusForbidden, "cannot modify foreign cron job")
 		return
 	}
 	updated, err := s.engine.store.SetCronJobEnabled(req.ID, req.Enabled)
@@ -393,8 +387,9 @@ func (s *IPCServer) handleCronRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	profile, ok := s.requireCronProfile(w, r)
+	isAdmin, ok := s.authenticate(r)
 	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
 	var req struct {
@@ -413,8 +408,8 @@ func (s *IPCServer) handleCronRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "cron job not found")
 		return
 	}
-	if !s.canAccessCronJobIPC(profile, *job) {
-		writeJSONError(w, http.StatusForbidden, "profile cannot trigger foreign cron job")
+	if !s.canAccessCronJobIPC(isAdmin, *job) {
+		writeJSONError(w, http.StatusForbidden, "cannot trigger foreign cron job")
 		return
 	}
 	if err := s.engine.scheduler.RunNow(context.Background(), req.ID); err != nil {

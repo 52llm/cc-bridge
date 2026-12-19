@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/52llm/cc-bridge/internal/config"
 	"github.com/52llm/cc-bridge/internal/types"
 )
 
@@ -22,8 +21,7 @@ type TurnReq struct {
 	Model           string
 	ReasoningEffort string
 	Images          []string
-	Profile         config.ProfileConfig
-	Env             map[string]string // Per-turn or bridge IPC env vars
+	Env             map[string]string // Per-turn runtime & IM context env vars
 	IdleTimeout     time.Duration
 	MaxTimeout      time.Duration
 }

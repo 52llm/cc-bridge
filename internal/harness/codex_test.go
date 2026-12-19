@@ -8,7 +8,7 @@ import (
 	"github.com/52llm/cc-bridge/internal/config"
 )
 
-func TestCodexAppServerHandshakeAndClose(t *testing.T) {
+func TestCodexAppServerHandshakeAndPerThreadEnv(t *testing.T) {
 	if _, err := CheckBinary("codex"); err != nil {
 		t.Skip("codex binary not available")
 	}
@@ -22,12 +22,8 @@ func TestCodexAppServerHandshakeAndClose(t *testing.T) {
 		OpenAIBaseURL: "https://example.invalid/v1",
 		APIKey:        "sk-dummy-handshake-test",
 	}
-	profile := config.ProfileConfig{
-		Name:      "test",
-		InjectEnv: map[string]string{"APP_ROLE": "admin"},
-	}
 
-	client, err := startCodexClient(ctx, cfg, t.TempDir(), profile, nil)
+	client, err := startCodexClient(ctx, cfg, t.TempDir(), map[string]string{"CC_BRIDGE_SOCK": "/tmp/test.sock"})
 	if err != nil {
 		t.Fatalf("startCodexClient failed: %v", err)
 	}
@@ -37,7 +33,11 @@ func TestCodexAppServerHandshakeAndClose(t *testing.T) {
 		t.Fatalf("expected codex app-server client to be alive")
 	}
 
-	// Verify thread/start succeeds over JSON-RPC.
+	threadCfg := buildThreadEnvConfig(map[string]string{
+		"CC_BRIDGE_SENDER_ID": "ou_sender_1",
+		"CC_BRIDGE_CHAT_ID":   "oc_chat_1",
+	})
+
 	var resp struct {
 		Thread struct {
 			ID string `json:"id"`
@@ -47,6 +47,7 @@ func TestCodexAppServerHandshakeAndClose(t *testing.T) {
 		"cwd":            t.TempDir(),
 		"approvalPolicy": "never",
 		"sandbox":        "workspace-write",
+		"config":         threadCfg,
 	}, &resp); err != nil {
 		t.Fatalf("thread/start failed: %v", err)
 	}

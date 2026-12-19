@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,21 +21,20 @@ import (
 )
 
 type CodexRunner struct {
-	cfg       config.CodexConfig
-	dataDir   string
-	baseEnvFn func(profile config.ProfileConfig) map[string]string
+	cfg     config.CodexConfig
+	dataDir string
+	baseEnv map[string]string
 
-	mu      sync.Mutex
-	clients map[string]*codexClient
-	closed  bool
+	mu     sync.Mutex
+	client *codexClient
+	closed bool
 }
 
-func NewCodexRunner(cfg config.CodexConfig, dataDir string, baseEnvFn func(profile config.ProfileConfig) map[string]string) *CodexRunner {
+func NewCodexRunner(cfg config.CodexConfig, dataDir string, baseEnv map[string]string) *CodexRunner {
 	return &CodexRunner{
-		cfg:       cfg,
-		dataDir:   dataDir,
-		baseEnvFn: baseEnvFn,
-		clients:   make(map[string]*codexClient),
+		cfg:     cfg,
+		dataDir: dataDir,
+		baseEnv: baseEnv,
 	}
 }
 
@@ -43,55 +43,90 @@ func (r *CodexRunner) Name() string { return "codex" }
 func (r *CodexRunner) Close() error {
 	r.mu.Lock()
 	r.closed = true
-	clients := make([]*codexClient, 0, len(r.clients))
-	for _, c := range r.clients {
-		clients = append(clients, c)
-	}
-	r.clients = make(map[string]*codexClient)
+	c := r.client
+	r.client = nil
 	r.mu.Unlock()
 
-	for _, c := range clients {
+	if c != nil {
 		c.close()
 	}
 	return nil
 }
 
-func (r *CodexRunner) getOrStartClient(ctx context.Context, profile config.ProfileConfig) (*codexClient, error) {
+func (r *CodexRunner) getOrStartClient(ctx context.Context) (*codexClient, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, errors.New("codex runner is closed")
 	}
-	if c, ok := r.clients[profile.Name]; ok && c.isAlive() {
-		return c, nil
+	if r.client != nil && r.client.isAlive() {
+		return r.client, nil
 	}
 	extraEnv := map[string]string{}
-	if r.baseEnvFn != nil {
-		for k, v := range r.baseEnvFn(profile) {
-			extraEnv[k] = v
-		}
+	for k, v := range r.baseEnv {
+		extraEnv[k] = v
 	}
-	c, err := startCodexClient(ctx, r.cfg, r.dataDir, profile, extraEnv)
+	c, err := startCodexClient(ctx, r.cfg, r.dataDir, extraEnv)
 	if err != nil {
 		return nil, err
 	}
-	r.clients[profile.Name] = c
+	r.client = c
 	return c, nil
 }
 
-func (r *CodexRunner) invalidateClient(profileName string, target *codexClient) {
+func (r *CodexRunner) invalidateClient(target *codexClient) {
 	r.mu.Lock()
-	if cur, ok := r.clients[profileName]; ok && cur == target {
-		delete(r.clients, profileName)
+	if r.client == target {
+		r.client = nil
 	}
 	r.mu.Unlock()
 	target.close()
 }
 
+func envSignature(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(env[k])
+		b.WriteByte('\x00')
+	}
+	return b.String()
+}
+
+func buildThreadEnvConfig(env map[string]string) map[string]any {
+	if len(env) == 0 {
+		return nil
+	}
+	envCopy := make(map[string]string, len(env))
+	for k, v := range env {
+		if v != "" {
+			envCopy[k] = v
+		}
+	}
+	if len(envCopy) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"shell_environment_policy": map[string]any{
+			"inherit": "all",
+			"set":     envCopy,
+		},
+	}
+}
+
 func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, error) {
-	client, err := r.getOrStartClient(ctx, req.Profile)
+	client, err := r.getOrStartClient(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("start codex app-server (profile=%s): %w", req.Profile.Name, err)
+		return nil, fmt.Errorf("start codex app-server: %w", err)
 	}
 
 	sandboxMode := mapCodexSandboxMode(req.Mode)
@@ -104,8 +139,23 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		effort = r.cfg.ReasoningEffort
 	}
 
+	envSig := envSignature(req.Env)
+	threadCfg := buildThreadEnvConfig(req.Env)
+
 	var threadID string
 	if req.SessionID != "" {
+		// If this thread is already loaded in memory with a different env (e.g. different sender
+		// in a group chat or updated turn context), unsubscribe first so thread/resume reloads
+		// from rollout with the fresh shell_environment_policy.
+		if prevSig, loaded := client.getThreadEnvSig(req.SessionID); loaded && prevSig != envSig {
+			unsubCtx, unsubCancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = client.call(unsubCtx, "thread/unsubscribe", map[string]any{
+				"threadId": req.SessionID,
+			}, nil)
+			unsubCancel()
+			client.clearThreadEnvSig(req.SessionID)
+		}
+
 		resumeParams := map[string]any{
 			"threadId":       req.SessionID,
 			"cwd":            req.WorkDir,
@@ -114,6 +164,9 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		}
 		if model != "" {
 			resumeParams["model"] = model
+		}
+		if threadCfg != nil {
+			resumeParams["config"] = threadCfg
 		}
 		var resumeResp struct {
 			Thread struct {
@@ -127,6 +180,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		if threadID == "" {
 			threadID = req.SessionID
 		}
+		client.setThreadEnvSig(threadID, envSig)
 	} else {
 		startParams := map[string]any{
 			"cwd":            req.WorkDir,
@@ -136,6 +190,9 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		if model != "" {
 			startParams["model"] = model
 		}
+		if threadCfg != nil {
+			startParams["config"] = threadCfg
+		}
 		var startResp struct {
 			Thread struct {
 				ID string `json:"id"`
@@ -143,7 +200,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		}
 		if err := client.call(ctx, "thread/start", startParams, &startResp); err != nil {
 			if !client.isAlive() {
-				r.invalidateClient(req.Profile.Name, client)
+				r.invalidateClient(client)
 			}
 			return nil, fmt.Errorf("thread/start: %w", err)
 		}
@@ -151,6 +208,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		if threadID == "" {
 			return nil, errors.New("thread/start returned empty thread id")
 		}
+		client.setThreadEnvSig(threadID, envSig)
 	}
 
 	// Register active turn subscriber BEFORE sending turn/start so no early notification is lost.
@@ -174,7 +232,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		"threadId":       threadID,
 		"cwd":            req.WorkDir,
 		"approvalPolicy": "never",
-		"sandboxPolicy":  buildCodexSandboxPolicy(req.Mode, req.Profile.CodexNetworkAccess),
+		"sandboxPolicy":  buildCodexSandboxPolicy(req.Mode, r.cfg.NetworkAccessEnabled()),
 		"input":          inputs,
 	}
 	if model != "" {
@@ -224,13 +282,13 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 				}
 				idleTimer.Reset(idleTimeout)
 			case <-idleTimer.C:
-				r.abortTurn(client, req.Profile.Name, threadID, sub, fmt.Errorf("codex turn idle timeout (%s)", idleTimeout))
+				r.abortTurn(client, threadID, sub, fmt.Errorf("codex turn idle timeout (%s)", idleTimeout))
 				return
 			case <-maxTimer.C:
-				r.abortTurn(client, req.Profile.Name, threadID, sub, fmt.Errorf("codex turn max timeout (%s)", maxTimeout))
+				r.abortTurn(client, threadID, sub, fmt.Errorf("codex turn max timeout (%s)", maxTimeout))
 				return
 			case <-ctx.Done():
-				r.abortTurn(client, req.Profile.Name, threadID, sub, ctx.Err())
+				r.abortTurn(client, threadID, sub, ctx.Err())
 				return
 			}
 		}
@@ -272,7 +330,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 	return handle, nil
 }
 
-func (r *CodexRunner) abortTurn(client *codexClient, profileName, threadID string, sub *turnSub, reason error) {
+func (r *CodexRunner) abortTurn(client *codexClient, threadID string, sub *turnSub, reason error) {
 	turnID := sub.getTurnID()
 	if turnID != "" && client.isAlive() {
 		intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -293,7 +351,7 @@ func (r *CodexRunner) abortTurn(client *codexClient, profileName, threadID strin
 		sub.closeEvents()
 	}
 	if !client.isAlive() {
-		r.invalidateClient(profileName, client)
+		r.invalidateClient(client)
 	}
 }
 
@@ -413,10 +471,9 @@ func (s *turnSub) closeEvents() {
 }
 
 type codexClient struct {
-	profileName string
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	writeMu     sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	writeMu sync.Mutex
 
 	nextID atomic.Int64
 
@@ -426,14 +483,35 @@ type codexClient struct {
 	turnsMu sync.Mutex
 	turns   map[string]*turnSub
 
+	threadEnvMu  sync.Mutex
+	threadEnvSig map[string]string
+
 	alive atomic.Bool
+}
+
+func (c *codexClient) getThreadEnvSig(threadID string) (string, bool) {
+	c.threadEnvMu.Lock()
+	defer c.threadEnvMu.Unlock()
+	sig, ok := c.threadEnvSig[threadID]
+	return sig, ok
+}
+
+func (c *codexClient) setThreadEnvSig(threadID, sig string) {
+	c.threadEnvMu.Lock()
+	defer c.threadEnvMu.Unlock()
+	c.threadEnvSig[threadID] = sig
+}
+
+func (c *codexClient) clearThreadEnvSig(threadID string) {
+	c.threadEnvMu.Lock()
+	defer c.threadEnvMu.Unlock()
+	delete(c.threadEnvSig, threadID)
 }
 
 func startCodexClient(
 	ctx context.Context,
 	cfg config.CodexConfig,
 	_ string,
-	profile config.ProfileConfig,
 	extraEnv map[string]string,
 ) (*codexClient, error) {
 	envOverlay := map[string]string{}
@@ -452,7 +530,7 @@ func startCodexClient(
 		envOverlay[k] = v
 	}
 
-	env := BuildProfileEnv(profile, envOverlay)
+	env := BuildEnv(envOverlay)
 
 	args := []string{"app-server", "--stdio", "-c", `approval_policy="never"`}
 	if cfg.OpenAIBaseURL != "" {
@@ -465,7 +543,7 @@ func startCodexClient(
 		args = append(args, "-c", fmt.Sprintf("%s=%s", k, v))
 	}
 
-	cmd := WrapCommandForProfile(profile, env, "", cfg.Bin, args...)
+	cmd := NewCommand(env, "", cfg.Bin, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("codex stdin pipe: %w", err)
@@ -484,11 +562,11 @@ func startCodexClient(
 	}
 
 	c := &codexClient{
-		profileName: profile.Name,
-		cmd:         cmd,
-		stdin:       stdin,
-		pending:     make(map[int64]chan rpcResult),
-		turns:       make(map[string]*turnSub),
+		cmd:          cmd,
+		stdin:        stdin,
+		pending:      make(map[int64]chan rpcResult),
+		turns:        make(map[string]*turnSub),
+		threadEnvSig: make(map[string]string),
 	}
 	c.alive.Store(true)
 
@@ -531,7 +609,7 @@ func startCodexClient(
 		}
 	}
 
-	log.Printf("[codex] app-server ready profile=%s pid=%d home=%s", profile.Name, cmd.Process.Pid, homeDesc)
+	log.Printf("[codex] app-server ready pid=%d home=%s", cmd.Process.Pid, homeDesc)
 	return c, nil
 }
 
@@ -645,7 +723,7 @@ func (c *codexClient) logStderr(r io.Reader) {
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line != "" {
-			log.Printf("[codex:%s stderr] %s", c.profileName, line)
+			log.Printf("[codex stderr] %s", line)
 		}
 	}
 }
@@ -662,7 +740,7 @@ func (c *codexClient) readLoop(r io.Reader) {
 		}
 		var env rpcEnvelope
 		if err := json.Unmarshal([]byte(line), &env); err != nil {
-			log.Printf("[codex:%s] skip invalid json line: %v", c.profileName, err)
+			log.Printf("[codex] skip invalid json line: %v", err)
 			continue
 		}
 
@@ -693,7 +771,7 @@ func (c *codexClient) readLoop(r io.Reader) {
 
 func (c *codexClient) handleEOF() {
 	c.alive.Store(false)
-	log.Printf("[codex:%s] app-server stdout closed", c.profileName)
+	log.Printf("[codex] app-server stdout closed")
 
 	// Fail all pending RPC calls.
 	c.pendMu.Lock()

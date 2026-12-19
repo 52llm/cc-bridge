@@ -18,7 +18,6 @@ type Config struct {
 	Codex      CodexConfig                `toml:"codex"`
 	Claude     ClaudeConfig               `toml:"claude"`
 	Hooks      HooksConfig                `toml:"hooks"`
-	Profiles   map[string]ProfileConfig   `toml:"profiles"`
 	Workspaces map[string]WorkspaceConfig `toml:"workspaces"`
 }
 
@@ -35,6 +34,7 @@ type BridgeConfig struct {
 	Stream              *bool  `toml:"stream"`
 	ShowTools           *bool  `toml:"show_tools"`
 	CardUpdateIntervalM int    `toml:"card_update_interval_ms"`
+	PromptPreamble      string `toml:"prompt_preamble"`
 }
 
 func (b BridgeConfig) StreamEnabled() bool {
@@ -59,6 +59,7 @@ type FeishuConfig struct {
 	AppID                 string   `toml:"app_id"`
 	AppSecret             string   `toml:"app_secret"`
 	AllowedUsers          []string `toml:"allowed_users"`
+	AdminUsers            []string `toml:"admin_users"`
 	RequireMentionInGroup bool     `toml:"require_mention_in_group"`
 	AckEmoji              string   `toml:"ack_emoji"`
 }
@@ -70,7 +71,15 @@ type CodexConfig struct {
 	ReasoningEffort string            `toml:"reasoning_effort"`
 	OpenAIBaseURL   string            `toml:"openai_base_url"`
 	APIKey          string            `toml:"api_key"`
+	NetworkAccess   *bool             `toml:"network_access"`
 	ExtraConfig     map[string]string `toml:"extra_config"`
+}
+
+func (c CodexConfig) NetworkAccessEnabled() bool {
+	if c.NetworkAccess == nil {
+		return true
+	}
+	return *c.NetworkAccess
 }
 
 type ClaudeConfig struct {
@@ -82,21 +91,6 @@ type ClaudeConfig struct {
 type HooksConfig struct {
 	CardActionCommand []string `toml:"card_action_command"`
 	CardActionWorkDir string   `toml:"card_action_workdir"`
-}
-
-type ProfileConfig struct {
-	Name               string            `toml:"-"`
-	Default            bool              `toml:"default"`
-	Users              []string          `toml:"users"`
-	Mode               string            `toml:"mode"`
-	CodexNetworkAccess bool              `toml:"codex_network_access"`
-	EnvAllowlist       []string          `toml:"env_allowlist"`
-	InjectEnv          map[string]string `toml:"inject_env"`
-	LockWorkspace      string            `toml:"lock_workspace"`
-	AllowedCommands    []string          `toml:"allowed_commands"`
-	AllowCron          bool              `toml:"allow_cron"`
-	AllowCardHook      bool              `toml:"allow_card_hook"`
-	PromptPreamble     string            `toml:"prompt_preamble"`
 }
 
 type WorkspaceConfig struct {
@@ -219,6 +213,8 @@ func (c *Config) normalizeAndValidate() error {
 	if c.IM.Feishu.AckEmoji == "" {
 		c.IM.Feishu.AckEmoji = "OnIt"
 	}
+	c.IM.Feishu.AllowedUsers = cleanIDList(c.IM.Feishu.AllowedUsers)
+	c.IM.Feishu.AdminUsers = cleanIDList(c.IM.Feishu.AdminUsers)
 	if c.Codex.Bin == "" {
 		c.Codex.Bin = "codex"
 	}
@@ -260,7 +256,6 @@ func (c *Config) normalizeAndValidate() error {
 		c.Workspaces[name] = ws
 	}
 	if c.Bridge.DefaultWorkspace == "" {
-		// Pick deterministic first workspace name
 		names := make([]string, 0, len(c.Workspaces))
 		for k := range c.Workspaces {
 			names = append(names, k)
@@ -270,90 +265,56 @@ func (c *Config) normalizeAndValidate() error {
 	} else if _, ok := c.Workspaces[c.Bridge.DefaultWorkspace]; !ok {
 		return fmt.Errorf("default_workspace %q not found in [workspaces]", c.Bridge.DefaultWorkspace)
 	}
-
-	// Normalize profiles; if none configured, synthesize single "default" profile bound to allowed_users.
-	if len(c.Profiles) == 0 {
-		c.Profiles = map[string]ProfileConfig{
-			"default": {
-				Name:               "default",
-				Default:            len(c.IM.Feishu.AllowedUsers) == 0,
-				Users:              c.IM.Feishu.AllowedUsers,
-				Mode:               string(types.ModeWorkspace),
-				CodexNetworkAccess: true,
-				AllowedCommands:    []string{"*"},
-				AllowCron:          true,
-				AllowCardHook:      true,
-			},
-		}
-	} else {
-		for name, p := range c.Profiles {
-			p.Name = name
-			if p.Mode != "" {
-				if _, ok := types.ParseAccessMode(p.Mode); !ok {
-					return fmt.Errorf("profile %q: invalid mode %q", name, p.Mode)
-				}
-			}
-			if p.LockWorkspace != "" {
-				if _, ok := c.Workspaces[p.LockWorkspace]; !ok {
-					return fmt.Errorf("profile %q: lock_workspace %q not found", name, p.LockWorkspace)
-				}
-			}
-			c.Profiles[name] = p
-		}
-	}
 	return nil
 }
 
-// ResolveProfile maps an IM sender ID to a configured execution Profile.
-// Returns (profile, true) if authorized, or (zero, false) if the sender should be silently ignored.
-func (c *Config) ResolveProfile(senderID string) (ProfileConfig, bool) {
-	// 1. Explicit user match wins (sorted by profile name for determinism).
-	names := make([]string, 0, len(c.Profiles))
-	for name := range c.Profiles {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-
-	for _, name := range names {
-		p := c.Profiles[name]
-		for _, u := range p.Users {
-			if strings.TrimSpace(u) != "" && strings.TrimSpace(u) == senderID {
-				return p, true
-			}
+func cleanIDList(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		v := strings.TrimSpace(s)
+		if v != "" {
+			out = append(out, v)
 		}
 	}
-
-	// 2. If global allowed_users is set and sender isn't in it, deny before falling back to default.
-	if len(c.IM.Feishu.AllowedUsers) > 0 {
-		allowed := false
-		for _, u := range c.IM.Feishu.AllowedUsers {
-			if strings.TrimSpace(u) == senderID {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return ProfileConfig{}, false
-		}
-	}
-
-	// 3. Fallback to default profile.
-	for _, name := range names {
-		p := c.Profiles[name]
-		if p.Default {
-			return p, true
-		}
-	}
-	return ProfileConfig{}, false
+	return out
 }
 
-// AllowsCommand checks whether a profile is permitted to run a given slash command (e.g. "/mode").
-func (p ProfileConfig) AllowsCommand(cmd string) bool {
-	if len(p.AllowedCommands) == 0 {
+// IsUserAllowed returns true if senderID is permitted to interact with the bot.
+// Empty allowed_users allows all users; admin_users are always implicitly allowed.
+func (c *Config) IsUserAllowed(senderID string) bool {
+	senderID = strings.TrimSpace(senderID)
+	if senderID == "" {
 		return false
 	}
-	for _, allowed := range p.AllowedCommands {
-		if allowed == "*" || strings.EqualFold(allowed, cmd) {
+	if len(c.IM.Feishu.AllowedUsers) == 0 {
+		return true
+	}
+	for _, u := range c.IM.Feishu.AllowedUsers {
+		if u == "*" || u == senderID {
+			return true
+		}
+	}
+	for _, u := range c.IM.Feishu.AdminUsers {
+		if u == senderID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBridgeAdmin returns true if senderID may execute bridge-level admin operations
+// (/agent, /model, /effort, /mode, /ws, /cd, global /cron).
+// When admin_users is empty, every allowed user is treated as a bridge admin (personal mode).
+func (c *Config) IsBridgeAdmin(senderID string) bool {
+	if !c.IsUserAllowed(senderID) {
+		return false
+	}
+	if len(c.IM.Feishu.AdminUsers) == 0 {
+		return true
+	}
+	senderID = strings.TrimSpace(senderID)
+	for _, u := range c.IM.Feishu.AdminUsers {
+		if u == senderID {
 			return true
 		}
 	}

@@ -4,10 +4,10 @@
 
 ## 特性
 
-- **薄桥接，重放权**：飞书官方 SDK 长连接 + Codex `app-server`（常驻池、真流式 delta、运行中 `turn/steer` 插话、`turn/interrupt` 优雅中断）与 Claude Code（`stream-json` + `--resume`），默认不人为硬切会话。
+- **薄桥接，重放权**：飞书官方 SDK 长连接 + Codex `app-server`（常驻单例、真流式 delta、运行中 `turn/steer` 插话、`turn/interrupt` 优雅中断）与 Claude Code（`stream-json` + `--resume`），直接复用本机标准 `~/.codex/` 与 `~/.claude/` 配置。
 - **单二进制闭环**：`cc-bridge daemon`、`cc-bridge send`、`cc-bridge cron`、`cc-bridge doctor`。
-- **流式 Card 2.0**：400ms 节流原地更新工具进度与正文，告别黑盒等待。
-- **通用多角色 Profile**：支持个人白名单模式，也支持按用户划分角色，分别配置环境变量白名单、注入变量、锁定工作区、命令白名单、定时任务权限及外部卡片回调 Hook。
+- **流式或纯终稿 Card 2.0**：支持 400ms 节流流式更新工具进度，也可设 `stream = false` / `show_tools = false` 仅发送最终回复。
+- **纯桥接边界，业务权限自治**：桥接层只管谁能对话（`allowed_users`）与谁能改桥接运行态（`admin_users`），并在每轮调用与卡片回调中客观透传飞书验签身份（`CC_BRIDGE_SENDER_ID`、`CC_BRIDGE_CHAT_ID`、`CC_BRIDGE_CHAT_TYPE`、`CC_BRIDGE_MSG_ID`、`CC_BRIDGE_SESSION_KEY`、`CC_BRIDGE_WORKSPACE`），业务侧按需自行鉴权（无论是简单超管还是细粒度动态台账）。
 
 ## 构建
 

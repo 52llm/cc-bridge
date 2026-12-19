@@ -107,7 +107,6 @@ type CardActionResp struct {
 type Session struct {
 	ID          string
 	IMKey       string
-	Profile     string
 	Workspace   string
 	Agent       string // "codex" | "claude"
 	ExternalSID string
@@ -137,7 +136,7 @@ type CronJob struct {
 	Timezone    string `json:"timezone"`
 	Workspace   string `json:"workspace"`
 	Agent       string `json:"agent"`
-	Profile     string `json:"profile"`
+	OwnerID     string `json:"owner_id"`
 	Prompt      string `json:"prompt"`
 	TargetIMKey string `json:"target_im_key"`
 	Enabled     bool   `json:"enabled"`

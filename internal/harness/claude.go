@@ -16,14 +16,14 @@ import (
 )
 
 type ClaudeRunner struct {
-	cfg       config.ClaudeConfig
-	baseEnvFn func(profile config.ProfileConfig) map[string]string
+	cfg     config.ClaudeConfig
+	baseEnv map[string]string
 }
 
-func NewClaudeRunner(cfg config.ClaudeConfig, baseEnvFn func(profile config.ProfileConfig) map[string]string) *ClaudeRunner {
+func NewClaudeRunner(cfg config.ClaudeConfig, baseEnv map[string]string) *ClaudeRunner {
 	return &ClaudeRunner{
-		cfg:       cfg,
-		baseEnvFn: baseEnvFn,
+		cfg:     cfg,
+		baseEnv: baseEnv,
 	}
 }
 
@@ -69,17 +69,15 @@ func (r *ClaudeRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle,
 	if r.cfg.ConfigDir != "" {
 		extraEnv["CLAUDE_CONFIG_DIR"] = r.cfg.ConfigDir
 	}
-	if r.baseEnvFn != nil {
-		for k, v := range r.baseEnvFn(req.Profile) {
-			extraEnv[k] = v
-		}
+	for k, v := range r.baseEnv {
+		extraEnv[k] = v
 	}
 	for k, v := range req.Env {
 		extraEnv[k] = v
 	}
-	env := BuildProfileEnv(req.Profile, extraEnv)
+	env := BuildEnv(extraEnv)
 
-	cmd := WrapCommandForProfile(req.Profile, env, req.WorkDir, r.cfg.Bin, args...)
+	cmd := NewCommand(env, req.WorkDir, r.cfg.Bin, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("claude stdout pipe: %w", err)
@@ -122,7 +120,7 @@ func (r *ClaudeRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle,
 				stderrBuf.WriteString(line)
 				stderrBuf.WriteByte('\n')
 			}
-			log.Printf("[claude:%s stderr] %s", req.Profile.Name, line)
+			log.Printf("[claude stderr] %s", line)
 		}
 	}()
 

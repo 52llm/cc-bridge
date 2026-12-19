@@ -19,8 +19,11 @@ card_update_interval_ms = 400
 [im.feishu]
 app_id = "${FEISHU_APP_ID}"
 app_secret = "${FEISHU_APP_SECRET}"
-# Personal mode: list your own open_id(s) and omit [profiles.*] below.
+# Who can talk to the bot. Empty = allow everyone (team mode); list open_id(s) for personal/restricted mode.
 allowed_users = ["${FEISHU_ALLOWED_USER}"]
+# Optional: restrict bridge-admin slash commands (/agent /model /effort /mode /ws /cd) and global /cron.
+# Empty = every allowed user is a bridge admin (personal mode).
+# admin_users = ["${FEISHU_ADMIN_USER}"]
 require_mention_in_group = true
 ack_emoji = "OnIt"
 
@@ -28,6 +31,7 @@ ack_emoji = "OnIt"
 # Uses standard ~/.codex/ (config.toml + auth.json) by default.
 # Uncomment fields below only when you want cc-bridge to override them.
 bin = "codex"
+network_access = true
 # codex_home = "~/.codex"
 # model = ""
 # reasoning_effort = ""
@@ -40,26 +44,15 @@ bin = "claude"
 # config_dir = "~/.claude"
 # model = ""
 
+# Optional: external interactive card action hook.
+# cc-bridge forwards verified operator identity via stdin JSON and CC_BRIDGE_SENDER_ID env var;
+# business-level authorization lives in your hook handler.
+# [hooks]
+# card_action_command = ["/path/to/handler"]
+# card_action_workdir = "/path/to/your/repo"
+
 [workspaces.main]
 group = "work"
 path = "/path/to/your/repo"
 agent = "codex"
 mode = "ws"
-
-# Optional: multi-role execution profiles for shared/team bots
-# [profiles.admin]
-# users = ["ou_admin_open_id"]
-# mode = "ws"
-# codex_network_access = true
-# allowed_commands = ["*"]
-# allow_cron = true
-# allow_card_hook = true
-#
-# [profiles.viewer]
-# default = true
-# mode = "ro"
-# env_allowlist = ["HOME", "PATH", "LANG", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]
-# lock_workspace = "main"
-# allowed_commands = ["/new", "/cron", "/status", "/stop", "/whoami", "/help"]
-# allow_cron = true
-# allow_card_hook = false

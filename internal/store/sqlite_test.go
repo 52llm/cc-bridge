@@ -9,7 +9,7 @@ import (
 	"github.com/52llm/cc-bridge/internal/types"
 )
 
-func TestStoreSessionIsolationAndTurns(t *testing.T) {
+func TestStoreSessionsTurnsAndCron(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "cc-bridge.db")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -17,35 +17,34 @@ func TestStoreSessionIsolationAndTurns(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Admin and user in the exact same group chat must have isolated sessions.
-	adminSess, err := st.CreateSession("feishu:oc_group1", "admin", "demo", "codex", "gpt-6.2-sol", types.ModeWorkspace)
+	sess1, err := st.CreateSession("feishu:oc_chat1", "demo", "codex", "gpt-6.2-sol", types.ModeWorkspace)
 	if err != nil {
-		t.Fatalf("CreateSession admin: %v", err)
+		t.Fatalf("CreateSession chat1: %v", err)
 	}
-	userSess, err := st.CreateSession("feishu:oc_group1", "user", "demo", "codex", "gpt-6.2-sol", types.ModeFull)
+	sess2, err := st.CreateSession("feishu:oc_chat2", "demo", "codex", "gpt-6.2-sol", types.ModeWorkspace)
 	if err != nil {
-		t.Fatalf("CreateSession user: %v", err)
+		t.Fatalf("CreateSession chat2: %v", err)
 	}
-	if adminSess.ID == userSess.ID {
+	if sess1.ID == sess2.ID {
 		t.Fatalf("expected distinct session IDs")
 	}
 
-	_ = st.UpdateSessionExternalSID(adminSess.ID, "thr_admin_1")
-	_ = st.UpdateSessionExternalSID(userSess.ID, "thr_user_1")
+	_ = st.UpdateSessionExternalSID(sess1.ID, "thr_1")
+	_ = st.UpdateSessionExternalSID(sess2.ID, "thr_2")
 
-	gotAdmin, _ := st.GetActiveSession("feishu:oc_group1", "admin", "demo")
-	gotUser, _ := st.GetActiveSession("feishu:oc_group1", "user", "demo")
-	if gotAdmin == nil || gotAdmin.ExternalSID != "thr_admin_1" {
-		t.Fatalf("admin session mismatch: %+v", gotAdmin)
+	got1, _ := st.GetActiveSession("feishu:oc_chat1", "demo")
+	got2, _ := st.GetActiveSession("feishu:oc_chat2", "demo")
+	if got1 == nil || got1.ExternalSID != "thr_1" {
+		t.Fatalf("chat1 session mismatch: %+v", got1)
 	}
-	if gotUser == nil || gotUser.ExternalSID != "thr_user_1" {
-		t.Fatalf("user session mismatch: %+v", gotUser)
+	if got2 == nil || got2.ExternalSID != "thr_2" {
+		t.Fatalf("chat2 session mismatch: %+v", got2)
 	}
 
 	// Turns chronological order
-	_ = st.AppendTurn(adminSess.ID, "feishu:oc_group1", "demo", "codex", "Q1", "A1")
-	_ = st.AppendTurn(adminSess.ID, "feishu:oc_group1", "demo", "codex", "Q2", "A2")
-	turns, err := st.RecentTurns("feishu:oc_group1", "demo", 5)
+	_ = st.AppendTurn(sess1.ID, "feishu:oc_chat1", "demo", "codex", "Q1", "A1")
+	_ = st.AppendTurn(sess1.ID, "feishu:oc_chat1", "demo", "codex", "Q2", "A2")
+	turns, err := st.RecentTurns("feishu:oc_chat1", "demo", 5)
 	if err != nil || len(turns) != 2 || turns[0].UserText != "Q1" || turns[1].UserText != "Q2" {
 		t.Fatalf("RecentTurns unexpected: %+v err=%v", turns, err)
 	}
@@ -56,16 +55,16 @@ func TestStoreSessionIsolationAndTurns(t *testing.T) {
 		Expr:        "0 9 * * *",
 		Workspace:   "demo",
 		Agent:       "codex",
-		Profile:     "admin",
+		OwnerID:     "ou_owner_1",
 		Prompt:      "汇总昨日状态",
-		TargetIMKey: "feishu:oc_group1",
+		TargetIMKey: "feishu:oc_chat1",
 		Enabled:     true,
 	})
 	if err != nil || job.ID == "" {
 		t.Fatalf("UpsertCronJob failed: %v", err)
 	}
 	jobs, _ := st.ListCronJobs()
-	if len(jobs) != 1 || !jobs[0].Enabled {
+	if len(jobs) != 1 || !jobs[0].Enabled || jobs[0].OwnerID != "ou_owner_1" {
 		t.Fatalf("ListCronJobs unexpected: %+v", jobs)
 	}
 	_, _ = st.SetCronJobEnabled(job.ID, false)
@@ -88,14 +87,15 @@ func TestStoreSessionIsolationAndTurns(t *testing.T) {
 	}
 }
 
-func TestEffortMigrationAndCrossEngineDeltaTurns(t *testing.T) {
+func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
-	// Simulate an older DB without the effort column.
+	// Simulate an older DB with legacy profile column and without effort / owner_id columns.
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open legacy db: %v", err)
 	}
-	_, err = rawDB.Exec(`CREATE TABLE sessions (
+	_, err = rawDB.Exec(`
+	CREATE TABLE sessions (
 		id TEXT PRIMARY KEY,
 		im_key TEXT NOT NULL,
 		profile TEXT NOT NULL DEFAULT 'default',
@@ -107,9 +107,23 @@ func TestEffortMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 		is_active INTEGER NOT NULL DEFAULT 1,
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
-	)`)
+	);
+	CREATE TABLE cron_jobs (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		expr TEXT NOT NULL,
+		timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+		workspace TEXT NOT NULL,
+		agent TEXT NOT NULL,
+		profile TEXT NOT NULL DEFAULT 'admin',
+		prompt TEXT NOT NULL,
+		target_im_key TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		last_run_at TEXT NOT NULL DEFAULT '',
+		last_status TEXT NOT NULL DEFAULT ''
+	);`)
 	if err != nil {
-		t.Fatalf("create legacy sessions: %v", err)
+		t.Fatalf("create legacy tables: %v", err)
 	}
 	_ = rawDB.Close()
 
@@ -119,7 +133,7 @@ func TestEffortMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 	}
 	defer st.Close()
 
-	codexSess, err := st.CreateSession("feishu:oc_1", "admin", "demo", "codex", "m1", types.ModeWorkspace)
+	codexSess, err := st.CreateSession("feishu:oc_1", "demo", "codex", "m1", types.ModeWorkspace)
 	if err != nil {
 		t.Fatalf("create codex session: %v", err)
 	}
@@ -131,11 +145,25 @@ func TestEffortMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 		t.Fatalf("expected effort=medium, got %+v", got)
 	}
 
+	// Verify migrated cron_jobs accepts owner_id
+	job, err := st.UpsertCronJob(types.CronJob{
+		Name:        "legacy-test",
+		Expr:        "0 8 * * *",
+		Workspace:   "demo",
+		Agent:       "codex",
+		OwnerID:     "ou_u1",
+		Prompt:      "ping",
+		TargetIMKey: "feishu:oc_1",
+		Enabled:     true,
+	})
+	if err != nil || job.OwnerID != "ou_u1" {
+		t.Fatalf("UpsertCronJob on migrated db failed: %+v err=%v", job, err)
+	}
+
 	// Simulate A (codex) -> B (claude) -> A (codex)
 	_ = st.AppendTurn(codexSess.ID, "feishu:oc_1", "demo", "codex", "codex Q1", "codex A1")
-	claudeSess, _ := st.CreateSession("feishu:oc_1", "admin", "demo", "claude", "", types.ModeWorkspace)
+	claudeSess, _ := st.CreateSession("feishu:oc_1", "demo", "claude", "", types.ModeWorkspace)
 
-	// Fresh claude session sees codex Q1
 	deltaForB, err := st.RecentForeignTurnsAfterSession(claudeSess.ID, "feishu:oc_1", "demo", 5)
 	if err != nil || len(deltaForB) != 1 || deltaForB[0].UserText != "codex Q1" {
 		t.Fatalf("deltaForB unexpected: %+v err=%v", deltaForB, err)
@@ -144,13 +172,11 @@ func TestEffortMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 	_ = st.AppendTurn(claudeSess.ID, "feishu:oc_1", "demo", "claude", "claude Q2", "claude A2")
 	_ = st.AppendTurn(claudeSess.ID, "feishu:oc_1", "demo", "claude", "claude Q3", "claude A3")
 
-	// Switching back to codex sees ONLY claude Q2 & Q3 (not codex Q1)
 	deltaForA, err := st.RecentForeignTurnsAfterSession(codexSess.ID, "feishu:oc_1", "demo", 5)
 	if err != nil || len(deltaForA) != 2 || deltaForA[0].UserText != "claude Q2" || deltaForA[1].UserText != "claude Q3" {
 		t.Fatalf("deltaForA unexpected: %+v err=%v", deltaForA, err)
 	}
 
-	// After codex speaks again, same-engine delta is empty
 	_ = st.AppendTurn(codexSess.ID, "feishu:oc_1", "demo", "codex", "codex Q4", "codex A4")
 	deltaEmpty, err := st.RecentForeignTurnsAfterSession(codexSess.ID, "feishu:oc_1", "demo", 5)
 	if err != nil || len(deltaEmpty) != 0 {

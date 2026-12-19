@@ -33,7 +33,7 @@ func TestValidateWorkspacePathGuardrails(t *testing.T) {
 	}
 }
 
-func TestLoadDualProfileConfigAndResolution(t *testing.T) {
+func TestLoadConfigAndAccessControl(t *testing.T) {
 	wsDir := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 
@@ -52,22 +52,7 @@ steer_on_busy = true
 [im.feishu]
 app_id = "cli_test"
 app_secret = "sec_test"
-
-[profiles.admin]
-users = ["${TEST_ADMIN_UID}"]
-mode = "ws"
-codex_network_access = true
-allowed_commands = ["*"]
-allow_cron = true
-allow_card_hook = true
-
-[profiles.viewer]
-default = true
-mode = "ro"
-lock_workspace = "main"
-allowed_commands = ["/new", "/status", "/stop", "/whoami", "/help"]
-allow_cron = false
-allow_card_hook = false
+admin_users = ["${TEST_ADMIN_UID}"]
 
 [workspaces.main]
 group = "work"
@@ -90,26 +75,28 @@ mode = "ws"
 	if cfg.Bridge.BotTitle != "Ops Assistant" || !cfg.Bridge.SteerOnBusy {
 		t.Fatalf("Bridge section mismatch: %+v", cfg.Bridge)
 	}
-
-	adminP, ok := cfg.ResolveProfile("ou_admin_123")
-	if !ok || adminP.Name != "admin" {
-		t.Fatalf("expected admin profile, got ok=%v profile=%+v", ok, adminP)
-	}
-	if !adminP.AllowsCommand("/mode") || !adminP.AllowCron || !adminP.AllowCardHook {
-		t.Fatalf("admin profile missing expected privileges: %+v", adminP)
+	if !cfg.Codex.NetworkAccessEnabled() {
+		t.Fatalf("expected Codex.NetworkAccessEnabled() default true")
 	}
 
-	viewerP, ok := cfg.ResolveProfile("ou_other_member")
-	if !ok || viewerP.Name != "viewer" {
-		t.Fatalf("expected default viewer profile, got ok=%v profile=%+v", ok, viewerP)
+	// Empty allowed_users allows everyone; admin_users controls bridge-admin operations.
+	if !cfg.IsUserAllowed("ou_admin_123") || !cfg.IsBridgeAdmin("ou_admin_123") {
+		t.Fatalf("expected admin user allowed and bridge admin")
 	}
-	if viewerP.AllowsCommand("/mode") || viewerP.AllowsCommand("/cd") || viewerP.AllowsCommand("/cron") {
-		t.Fatalf("viewer profile should not allow privileged slash commands")
+	if !cfg.IsUserAllowed("ou_other_member") {
+		t.Fatalf("expected regular user allowed when allowed_users is empty")
 	}
-	if !viewerP.AllowsCommand("/new") || !viewerP.AllowsCommand("/stop") || !viewerP.AllowsCommand("/status") {
-		t.Fatalf("viewer profile should allow basic commands")
+	if cfg.IsBridgeAdmin("ou_other_member") {
+		t.Fatalf("regular user should not be bridge admin when admin_users is set")
 	}
-	if viewerP.AllowCron || viewerP.AllowCardHook || viewerP.LockWorkspace != "main" {
-		t.Fatalf("viewer profile restrictions mismatch: %+v", viewerP)
+
+	// Personal mode: explicit allowed_users and empty admin_users -> allowed user is bridge admin.
+	cfg.IM.Feishu.AllowedUsers = []string{"ou_owner"}
+	cfg.IM.Feishu.AdminUsers = nil
+	if !cfg.IsUserAllowed("ou_owner") || !cfg.IsBridgeAdmin("ou_owner") {
+		t.Fatalf("personal mode owner should be allowed and admin")
+	}
+	if cfg.IsUserAllowed("ou_stranger") || cfg.IsBridgeAdmin("ou_stranger") {
+		t.Fatalf("stranger should be rejected when allowed_users is set")
 	}
 }

@@ -14,7 +14,7 @@ import (
 	"github.com/52llm/cc-bridge/internal/types"
 )
 
-func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
+func TestCronScopeIsolationForNonAdminUsers(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
 	if err != nil {
@@ -22,27 +22,15 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 	}
 	defer st.Close()
 
-	adminProfile := config.ProfileConfig{
-		Name:            "admin",
-		AllowedCommands: []string{"*"},
-		AllowCron:       true,
-	}
-	userProfile := config.ProfileConfig{
-		Name:            "user",
-		Default:         true,
-		LockWorkspace:   "main",
-		AllowedCommands: []string{"/new", "/cron", "/status", "/stop", "/whoami", "/help"},
-		AllowCron:       true,
-	}
-
 	cfg := &config.Config{
 		Bridge: config.BridgeConfig{
 			DataDir:          tmp,
 			DefaultWorkspace: "main",
 		},
-		Profiles: map[string]config.ProfileConfig{
-			"admin": adminProfile,
-			"user":  userProfile,
+		IM: config.IMConfig{
+			Feishu: config.FeishuConfig{
+				AdminUsers: []string{"ou_admin"},
+			},
 		},
 		Workspaces: map[string]config.WorkspaceConfig{
 			"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "ws"},
@@ -57,17 +45,17 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 	}
 	eng.scheduler = cron.NewScheduler(st, nil)
 
-	ipc, err := NewIPCServer(filepath.Join(tmp, "cc-bridge.sock"), eng, cfg.Profiles)
+	ipc, err := NewIPCServer(filepath.Join(tmp, "cc-bridge.sock"), eng)
 	if err != nil {
 		t.Fatalf("new ipc: %v", err)
 	}
-	userTok := ipc.TokenForProfile("user")
-	adminTok := ipc.TokenForProfile("admin")
+	userTok := ipc.TokenFor(false)
+	adminTok := ipc.TokenFor(true)
 
 	// Seed an admin job and another user's chat job.
 	adminJob, err := st.UpsertCronJob(types.CronJob{
 		Name: "admin-job", Expr: "0 9 * * *", Timezone: "Asia/Shanghai",
-		Workspace: "main", Agent: "codex", Profile: "admin", Prompt: "admin check",
+		Workspace: "main", Agent: "codex", OwnerID: "ou_admin", Prompt: "admin check",
 		TargetIMKey: "feishu:oc_admin", Enabled: true,
 	})
 	if err != nil {
@@ -75,20 +63,21 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 	}
 	otherUserJob, err := st.UpsertCronJob(types.CronJob{
 		Name: "other-chat-job", Expr: "0 10 * * *", Timezone: "Asia/Shanghai",
-		Workspace: "main", Agent: "codex", Profile: "user", Prompt: "other chat",
+		Workspace: "main", Agent: "codex", OwnerID: "ou_other", Prompt: "other chat",
 		TargetIMKey: "feishu:oc_other", Enabled: true,
 	})
 	if err != nil {
 		t.Fatalf("seed other job: %v", err)
 	}
 
-	// Simulate active turn for user in feishu:oc_u1.
-	eng.activeTurns["feishu:oc_u1|user"] = &activeRun{
-		profileName: "user",
-		imKey:       "feishu:oc_u1",
+	// Simulate active turn for non-admin user in feishu:oc_u1.
+	eng.activeTurns["feishu:oc_u1|main"] = &activeRun{
+		senderID: "ou_u1",
+		isAdmin:  false,
+		imKey:    "feishu:oc_u1",
 	}
 
-	// 1. User cannot create a cron job targeting another chat.
+	// 1. Scoped token cannot create a cron job targeting another chat.
 	addForeignBody, _ := json.Marshal(IPCCronAddReq{
 		Name: "bad", Expr: "0 9 * * *", Workspace: "alt", Prompt: "hi", TargetIMKey: "feishu:oc_admin",
 	})
@@ -100,9 +89,9 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 		t.Fatalf("expected 403 for foreign target cron add, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. User can create a cron job for their own active session; locked workspace is enforced.
+	// 2. Scoped token can create a cron job for its own active session; default workspace & owner are enforced.
 	addOwnBody, _ := json.Marshal(IPCCronAddReq{
-		Name: "own-job", Expr: "0 9 * * *", Workspace: "alt", Prompt: "daily report", TargetIMKey: "feishu:oc_u1",
+		Name: "own-job", Expr: "0 9 * * *", Workspace: "alt", OwnerID: "ou_spoofed", Prompt: "daily report", TargetIMKey: "feishu:oc_u1",
 	})
 	req = httptest.NewRequest(http.MethodPost, "/v1/cron/add", bytes.NewReader(addOwnBody))
 	req.Header.Set("X-CC-Bridge-Token", userTok)
@@ -118,11 +107,11 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &addResp); err != nil {
 		t.Fatalf("decode addResp: %v", err)
 	}
-	if addResp.Job.Profile != "user" || addResp.Job.Workspace != "main" {
-		t.Fatalf("expected profile=user workspace=main (locked), got %+v", addResp.Job)
+	if addResp.Job.OwnerID != "ou_u1" || addResp.Job.Workspace != "main" {
+		t.Fatalf("expected owner=ou_u1 workspace=main, got %+v", addResp.Job)
 	}
 
-	// 3. User list only returns jobs scoped to their active session & profile.
+	// 3. Scoped list only returns jobs for the active session.
 	req = httptest.NewRequest(http.MethodGet, "/v1/cron/list", nil)
 	req.Header.Set("X-CC-Bridge-Token", userTok)
 	rec = httptest.NewRecorder()
@@ -138,7 +127,7 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 		t.Fatalf("user should only see own active session job, got %+v", listResp.Jobs)
 	}
 
-	// 4. User cannot delete admin job or another chat's job.
+	// 4. Scoped token cannot delete admin job or another chat's job.
 	for _, forbiddenID := range []string{adminJob.ID, otherUserJob.ID} {
 		body, _ := json.Marshal(map[string]string{"id": forbiddenID})
 		req = httptest.NewRequest(http.MethodPost, "/v1/cron/delete", bytes.NewReader(body))
@@ -150,17 +139,17 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 		}
 	}
 
-	// 5. User still cannot send to a foreign chat even with AllowCron=true.
+	// 5. Scoped token cannot send to a foreign chat.
 	sendForeign, _ := json.Marshal(IPCSendReq{SessionKey: "feishu:oc_admin", Text: "spam"})
 	req = httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewReader(sendForeign))
 	req.Header.Set("X-CC-Bridge-Token", userTok)
 	rec = httptest.NewRecorder()
 	ipc.handleSend(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 sending to foreign chat with AllowCron=true, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 403 sending to foreign chat, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Admin sees all 3 jobs and can delete any.
+	// 6. Admin token sees all 3 jobs.
 	req = httptest.NewRequest(http.MethodGet, "/v1/cron/list", nil)
 	req.Header.Set("X-CC-Bridge-Token", adminTok)
 	rec = httptest.NewRecorder()
@@ -174,13 +163,13 @@ func TestCronScopeIsolationForNonPrivilegedProfile(t *testing.T) {
 	}
 
 	// 7. Slash command scope helper check.
-	if !canManageCronJob(userProfile, "feishu:oc_u1", addResp.Job) {
+	if !eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", addResp.Job) {
 		t.Fatalf("user should manage own chat job")
 	}
-	if canManageCronJob(userProfile, "feishu:oc_u1", adminJob) || canManageCronJob(userProfile, "feishu:oc_u1", otherUserJob) {
+	if eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", adminJob) || eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", otherUserJob) {
 		t.Fatalf("user must NOT manage admin or other chat jobs")
 	}
-	if !canManageCronJob(adminProfile, "feishu:oc_any", otherUserJob) {
+	if !eng.canManageCronJob("ou_admin", true, "feishu:oc_any", otherUserJob) {
 		t.Fatalf("admin should manage all jobs")
 	}
 }

@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/52llm/cc-bridge/internal/types"
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -27,7 +27,6 @@ CREATE TABLE IF NOT EXISTS chat_state (
 CREATE TABLE IF NOT EXISTS sessions (
 	id           TEXT PRIMARY KEY,
 	im_key       TEXT NOT NULL,
-	profile      TEXT NOT NULL DEFAULT 'default',
 	workspace    TEXT NOT NULL,
 	agent        TEXT NOT NULL,
 	external_sid TEXT NOT NULL DEFAULT '',
@@ -38,8 +37,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	created_at   TEXT NOT NULL,
 	updated_at   TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_lookup
-	ON sessions(im_key, profile, workspace, is_active, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_ws_lookup
+	ON sessions(im_key, workspace, is_active, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS turns (
 	id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +59,7 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
 	timezone      TEXT NOT NULL DEFAULT 'Asia/Shanghai',
 	workspace     TEXT NOT NULL,
 	agent         TEXT NOT NULL,
-	profile       TEXT NOT NULL DEFAULT 'admin',
+	owner_id      TEXT NOT NULL DEFAULT '',
 	prompt        TEXT NOT NULL,
 	target_im_key TEXT NOT NULL,
 	enabled       INTEGER NOT NULL DEFAULT 1,
@@ -87,7 +86,6 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Restrict DB permissions so isolated non-root profile users cannot read other users' history.
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		if _, statErr := os.Stat(p); statErr == nil {
 			_ = os.Chmod(p, 0o600)
@@ -96,31 +94,40 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-func migrateSchema(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(sessions)`)
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer rows.Close()
 
-	hasEffort := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
 		var notnull, pk int
 		var dflt sql.NullString
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func migrateSchema(db *sql.DB) error {
+	if ok, err := hasColumn(db, "sessions", "effort"); err != nil {
+		return err
+	} else if !ok {
+		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
-		if name == "effort" {
-			hasEffort = true
-		}
 	}
-	if err := rows.Err(); err != nil {
+	if ok, err := hasColumn(db, "cron_jobs", "owner_id"); err != nil {
 		return err
-	}
-	if !hasEffort {
-		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''`); err != nil {
+	} else if !ok {
+		if _, err := db.Exec(`ALTER TABLE cron_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -179,7 +186,7 @@ func scanSession(row interface{ Scan(...any) error }) (*types.Session, error) {
 	var modeStr, createdRaw, updatedRaw string
 	var isActive int
 	if err := row.Scan(
-		&sess.ID, &sess.IMKey, &sess.Profile, &sess.Workspace, &sess.Agent,
+		&sess.ID, &sess.IMKey, &sess.Workspace, &sess.Agent,
 		&sess.ExternalSID, &sess.Model, &sess.Effort, &modeStr, &isActive, &createdRaw, &updatedRaw,
 	); err != nil {
 		return nil, err
@@ -191,13 +198,13 @@ func scanSession(row interface{ Scan(...any) error }) (*types.Session, error) {
 	return &sess, nil
 }
 
-func (s *Store) GetActiveSession(imKey, profile, workspace string) (*types.Session, error) {
+func (s *Store) GetActiveSession(imKey, workspace string) (*types.Session, error) {
 	row := s.db.QueryRow(
-		`SELECT id, im_key, profile, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
+		`SELECT id, im_key, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
 		 FROM sessions
-		 WHERE im_key = ? AND profile = ? AND workspace = ? AND is_active = 1
+		 WHERE im_key = ? AND workspace = ? AND is_active = 1
 		 ORDER BY updated_at DESC LIMIT 1`,
-		imKey, profile, workspace,
+		imKey, workspace,
 	)
 	sess, err := scanSession(row)
 	if err == sql.ErrNoRows {
@@ -208,7 +215,7 @@ func (s *Store) GetActiveSession(imKey, profile, workspace string) (*types.Sessi
 
 func (s *Store) GetSessionByID(id string) (*types.Session, error) {
 	row := s.db.QueryRow(
-		`SELECT id, im_key, profile, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
+		`SELECT id, im_key, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
 		 FROM sessions WHERE id = ?`,
 		id,
 	)
@@ -219,7 +226,7 @@ func (s *Store) GetSessionByID(id string) (*types.Session, error) {
 	return sess, err
 }
 
-func (s *Store) CreateSession(imKey, profile, workspace, agent, model string, mode types.AccessMode) (*types.Session, error) {
+func (s *Store) CreateSession(imKey, workspace, agent, model string, mode types.AccessMode) (*types.Session, error) {
 	now := nowISO()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -228,17 +235,17 @@ func (s *Store) CreateSession(imKey, profile, workspace, agent, model string, mo
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(
-		`UPDATE sessions SET is_active = 0, updated_at = ? WHERE im_key = ? AND profile = ? AND workspace = ? AND is_active = 1`,
-		now, imKey, profile, workspace,
+		`UPDATE sessions SET is_active = 0, updated_at = ? WHERE im_key = ? AND workspace = ? AND is_active = 1`,
+		now, imKey, workspace,
 	); err != nil {
 		return nil, err
 	}
 
 	id := uuid.NewString()[:8]
 	if _, err := tx.Exec(
-		`INSERT INTO sessions(id, im_key, profile, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at)
-		 VALUES(?, ?, ?, ?, ?, '', ?, '', ?, 1, ?, ?)`,
-		id, imKey, profile, workspace, agent, model, string(mode), now, now,
+		`INSERT INTO sessions(id, im_key, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at)
+		 VALUES(?, ?, ?, ?, '', ?, '', ?, 1, ?, ?)`,
+		id, imKey, workspace, agent, model, string(mode), now, now,
 	); err != nil {
 		return nil, err
 	}
@@ -249,7 +256,6 @@ func (s *Store) CreateSession(imKey, profile, workspace, agent, model string, mo
 	return &types.Session{
 		ID:        id,
 		IMKey:     imKey,
-		Profile:   profile,
 		Workspace: workspace,
 		Agent:     agent,
 		Model:     model,
@@ -269,8 +275,8 @@ func (s *Store) ActivateSession(sess *types.Session) error {
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(
-		`UPDATE sessions SET is_active = 0, updated_at = ? WHERE im_key = ? AND profile = ? AND workspace = ? AND is_active = 1`,
-		now, sess.IMKey, sess.Profile, sess.Workspace,
+		`UPDATE sessions SET is_active = 0, updated_at = ? WHERE im_key = ? AND workspace = ? AND is_active = 1`,
+		now, sess.IMKey, sess.Workspace,
 	); err != nil {
 		return err
 	}
@@ -283,13 +289,13 @@ func (s *Store) ActivateSession(sess *types.Session) error {
 	return tx.Commit()
 }
 
-func (s *Store) FindLatestSessionByAgent(imKey, profile, workspace, agent string) (*types.Session, error) {
+func (s *Store) FindLatestSessionByAgent(imKey, workspace, agent string) (*types.Session, error) {
 	row := s.db.QueryRow(
-		`SELECT id, im_key, profile, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
+		`SELECT id, im_key, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
 		 FROM sessions
-		 WHERE im_key = ? AND profile = ? AND workspace = ? AND agent = ?
+		 WHERE im_key = ? AND workspace = ? AND agent = ?
 		 ORDER BY updated_at DESC LIMIT 1`,
-		imKey, profile, workspace, agent,
+		imKey, workspace, agent,
 	)
 	sess, err := scanSession(row)
 	if err == sql.ErrNoRows {
@@ -298,16 +304,16 @@ func (s *Store) FindLatestSessionByAgent(imKey, profile, workspace, agent string
 	return sess, err
 }
 
-func (s *Store) ListSessions(imKey, profile, workspace string, limit int) ([]*types.Session, error) {
+func (s *Store) ListSessions(imKey, workspace string, limit int) ([]*types.Session, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	rows, err := s.db.Query(
-		`SELECT id, im_key, profile, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
+		`SELECT id, im_key, workspace, agent, external_sid, model, effort, mode, is_active, created_at, updated_at
 		 FROM sessions
-		 WHERE im_key = ? AND profile = ? AND workspace = ?
+		 WHERE im_key = ? AND workspace = ?
 		 ORDER BY updated_at DESC LIMIT ?`,
-		imKey, profile, workspace, limit,
+		imKey, workspace, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -397,7 +403,6 @@ func (s *Store) RecentTurns(imKey, workspace string, limit int) ([]types.Turn, e
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Reverse to chronological order
 	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 		rev[i], rev[j] = rev[j], rev[i]
 	}
@@ -406,7 +411,6 @@ func (s *Store) RecentTurns(imKey, workspace string, limit int) ([]types.Turn, e
 
 // RecentForeignTurnsAfterSession returns up to `limit` turns from OTHER sessions
 // in the same (imKey, workspace) that happened after `sessionID`'s last recorded turn.
-// Used when switching back (e.g. codex -> claude -> codex) so no intervening turns are lost.
 func (s *Store) RecentForeignTurnsAfterSession(sessionID, imKey, workspace string, limit int) ([]types.Turn, error) {
 	if limit <= 0 {
 		limit = 5
@@ -447,7 +451,7 @@ func (s *Store) RecentForeignTurnsAfterSession(sessionID, imKey, workspace strin
 
 func (s *Store) ListCronJobs() ([]types.CronJob, error) {
 	rows, err := s.db.Query(
-		`SELECT id, name, expr, timezone, workspace, agent, profile, prompt, target_im_key, enabled, last_run_at, last_status
+		`SELECT id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, last_run_at, last_status
 		 FROM cron_jobs ORDER BY id ASC`,
 	)
 	if err != nil {
@@ -459,7 +463,7 @@ func (s *Store) ListCronJobs() ([]types.CronJob, error) {
 	for rows.Next() {
 		var j types.CronJob
 		var enabled int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.Profile, &j.Prompt, &j.TargetIMKey, &enabled, &j.LastRunAt, &j.LastStatus); err != nil {
+		if err := rows.Scan(&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.OwnerID, &j.Prompt, &j.TargetIMKey, &enabled, &j.LastRunAt, &j.LastStatus); err != nil {
 			return nil, err
 		}
 		j.Enabled = enabled != 0
@@ -470,13 +474,13 @@ func (s *Store) ListCronJobs() ([]types.CronJob, error) {
 
 func (s *Store) GetCronJob(id string) (*types.CronJob, error) {
 	row := s.db.QueryRow(
-		`SELECT id, name, expr, timezone, workspace, agent, profile, prompt, target_im_key, enabled, last_run_at, last_status
+		`SELECT id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, last_run_at, last_status
 		 FROM cron_jobs WHERE id = ?`,
 		id,
 	)
 	var j types.CronJob
 	var enabled int
-	if err := row.Scan(&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.Profile, &j.Prompt, &j.TargetIMKey, &enabled, &j.LastRunAt, &j.LastStatus); err != nil {
+	if err := row.Scan(&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.OwnerID, &j.Prompt, &j.TargetIMKey, &enabled, &j.LastRunAt, &j.LastStatus); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -493,15 +497,12 @@ func (s *Store) UpsertCronJob(job types.CronJob) (types.CronJob, error) {
 	if job.Timezone == "" {
 		job.Timezone = "Asia/Shanghai"
 	}
-	if job.Profile == "" {
-		job.Profile = "admin"
-	}
 	en := 0
 	if job.Enabled {
 		en = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO cron_jobs(id, name, expr, timezone, workspace, agent, profile, prompt, target_im_key, enabled, last_run_at, last_status)
+		`INSERT INTO cron_jobs(id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, last_run_at, last_status)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   name = excluded.name,
@@ -509,11 +510,11 @@ func (s *Store) UpsertCronJob(job types.CronJob) (types.CronJob, error) {
 		   timezone = excluded.timezone,
 		   workspace = excluded.workspace,
 		   agent = excluded.agent,
-		   profile = excluded.profile,
+		   owner_id = excluded.owner_id,
 		   prompt = excluded.prompt,
 		   target_im_key = excluded.target_im_key,
 		   enabled = excluded.enabled`,
-		job.ID, job.Name, job.Expr, job.Timezone, job.Workspace, job.Agent, job.Profile, job.Prompt, job.TargetIMKey, en, job.LastRunAt, job.LastStatus,
+		job.ID, job.Name, job.Expr, job.Timezone, job.Workspace, job.Agent, job.OwnerID, job.Prompt, job.TargetIMKey, en, job.LastRunAt, job.LastStatus,
 	)
 	return job, err
 }
