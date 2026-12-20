@@ -38,9 +38,28 @@ type Engine struct {
 	activeMu    sync.Mutex
 	activeTurns map[string]*activeRun // lockKey -> activeRun
 
-	wg       sync.WaitGroup
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	wg        sync.WaitGroup
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	startedAt time.Time
+}
+
+type ActiveTurnInfo struct {
+	Workspace  string `json:"workspace"`
+	Agent      string `json:"agent"`
+	ElapsedSec int64  `json:"elapsed_sec"`
+}
+
+type EngineStatus struct {
+	OK                bool             `json:"ok"`
+	ActiveRuns        int              `json:"active_runs"`
+	ActiveTurns       int              `json:"active_turns"`
+	MaxConcurrentRuns int              `json:"max_concurrent_runs"`
+	DefaultAgent      string           `json:"default_agent"`
+	DefaultWorkspace  string           `json:"default_workspace"`
+	UptimeSec         int64            `json:"uptime_sec"`
+	Stopping          bool             `json:"stopping"`
+	Turns             []ActiveTurnInfo `json:"turns,omitempty"`
 }
 
 type activeRun struct {
@@ -64,6 +83,7 @@ func NewEngine(cfg *config.Config, st *store.Store, platform im.Platform) (*Engi
 		sessLocks:   make(map[string]*sync.Mutex),
 		activeTurns: make(map[string]*activeRun),
 		stopCh:      make(chan struct{}),
+		startedAt:   time.Now(),
 	}
 
 	ipcSrv, err := NewIPCServer(cfg.SocketPath(), e)
@@ -152,6 +172,44 @@ func (e *Engine) ActiveSessionSender(imKey string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (e *Engine) Status() EngineStatus {
+	now := time.Now()
+	e.activeMu.Lock()
+	turns := make([]ActiveTurnInfo, 0, len(e.activeTurns))
+	for _, r := range e.activeTurns {
+		elapsed := int64(now.Sub(r.startedAt).Seconds())
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		turns = append(turns, ActiveTurnInfo{
+			Workspace:  r.workspace,
+			Agent:      r.agent,
+			ElapsedSec: elapsed,
+		})
+	}
+	e.activeMu.Unlock()
+
+	activeRuns := len(e.sem)
+	if len(turns) > activeRuns {
+		activeRuns = len(turns)
+	}
+	uptime := int64(now.Sub(e.startedAt).Seconds())
+	if uptime < 0 {
+		uptime = 0
+	}
+	return EngineStatus{
+		OK:                true,
+		ActiveRuns:        activeRuns,
+		ActiveTurns:       len(turns),
+		MaxConcurrentRuns: e.cfg.Bridge.MaxConcurrentRuns,
+		DefaultAgent:      e.cfg.Bridge.DefaultAgent,
+		DefaultWorkspace:  e.cfg.Bridge.DefaultWorkspace,
+		UptimeSec:         uptime,
+		Stopping:          e.isStopping(),
+		Turns:             turns,
+	}
 }
 
 func (e *Engine) isStopping() bool {

@@ -65,6 +65,7 @@ func NewIPCServer(sockPath string, engine *Engine) (*IPCServer, error) {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/send", s.handleSend)
 	mux.HandleFunc("/v1/cron/list", s.handleCronList)
 	mux.HandleFunc("/v1/cron/add", s.handleCronAdd)
@@ -135,6 +136,18 @@ func (s *IPCServer) authenticate(r *http.Request) (bool, bool) {
 		return false, true
 	}
 	return false, false
+}
+
+func (s *IPCServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.authenticate(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.Status())
 }
 
 func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {

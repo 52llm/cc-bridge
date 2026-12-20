@@ -40,6 +40,8 @@ func main() {
 		err = runSend(args)
 	case "cron":
 		err = runCron(args)
+	case "status":
+		err = runStatus(args)
 	case "doctor":
 		err = runDoctor(args)
 	case "-h", "--help", "help":
@@ -63,6 +65,7 @@ Usage:
   cc-bridge daemon --config <config.toml>
   cc-bridge send [--session <im_key>] [--title <t>] [--text <md>] [--image <path>] [--file <path>]
   cc-bridge cron <list|add|del|pause|resume|run> [flags]
+  cc-bridge status [--config <config.toml>] [--sock <path>] [--json]
   cc-bridge doctor --config <config.toml> [--sync-skills] [--check-ws]
 `)
 }
@@ -112,6 +115,42 @@ func runDaemon(args []string) error {
 	log.Printf("[daemon] starting bridge data_dir=%s default_ws=%s default_agent=%s",
 		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent)
 	return eng.Start(ctx)
+}
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	sock := fs.String("sock", os.Getenv("CC_BRIDGE_SOCK"), "unix socket path")
+	cfgPath := fs.String("config", os.Getenv("CC_BRIDGE_CONFIG"), "optional config.toml to resolve socket path")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sockPath := strings.TrimSpace(*sock)
+	if sockPath == "" && strings.TrimSpace(*cfgPath) != "" {
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		sockPath = cfg.SocketPath()
+	}
+	raw, err := ipcRequestWithTimeout(sockPath, http.MethodGet, "/v1/status", nil, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		fmt.Println(strings.TrimSpace(string(raw)))
+		return nil
+	}
+	var st core.EngineStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return err
+	}
+	fmt.Printf("ok=%v active_runs=%d active_turns=%d max_concurrent=%d agent=%s workspace=%s uptime=%ds stopping=%v\n",
+		st.OK, st.ActiveRuns, st.ActiveTurns, st.MaxConcurrentRuns, st.DefaultAgent, st.DefaultWorkspace, st.UptimeSec, st.Stopping)
+	for _, t := range st.Turns {
+		fmt.Printf("  - turn workspace=%s agent=%s elapsed=%ds\n", t.Workspace, t.Agent, t.ElapsedSec)
+	}
+	return nil
 }
 
 func runSend(args []string) error {
@@ -383,11 +422,15 @@ func syncGlobalSkills(srcDir string) error {
 }
 
 func ipcRequest(sockPath, method, path string, payload any) ([]byte, error) {
+	return ipcRequestWithTimeout(sockPath, method, path, payload, 35*time.Second)
+}
+
+func ipcRequestWithTimeout(sockPath, method, path string, payload any, timeout time.Duration) ([]byte, error) {
 	if sockPath == "" {
 		sockPath = config.ExpandPath("~/.cc-bridge/cc-bridge.sock")
 	}
 	client := &http.Client{
-		Timeout: 35 * time.Second,
+		Timeout: timeout,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
