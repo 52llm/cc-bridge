@@ -1234,11 +1234,16 @@ func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*t
 	if e.cfg.Hooks.CardActionWorkDir != "" {
 		cmd.Dir = e.cfg.Hooks.CardActionWorkDir
 	}
-	cmd.Env = harness.BuildEnv(map[string]string{
+	hookEnv := map[string]string{
+		"CC_BRIDGE_SOCK":      e.cfg.SocketPath(),
 		"CC_BRIDGE_SENDER_ID": act.Operator,
 		"CC_BRIDGE_CHAT_ID":   act.ChatID,
 		"CC_BRIDGE_MSG_ID":    act.MessageID,
-	})
+	}
+	if act.Platform != "" && act.ChatID != "" {
+		hookEnv["CC_BRIDGE_SESSION_KEY"] = act.Platform + ":" + act.ChatID
+	}
+	cmd.Env = harness.BuildEnv(hookEnv)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
