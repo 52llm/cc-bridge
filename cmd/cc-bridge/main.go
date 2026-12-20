@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -102,19 +103,36 @@ func runDaemon(args []string) error {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	shuttingDown := make(chan struct{})
 	go func() {
-		sig := <-sigCh
-		log.Printf("[daemon] received signal %v, initiating graceful shutdown...", sig)
-		cancel()
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer shutCancel()
-		eng.Shutdown(shutCtx)
-		os.Exit(0)
+		select {
+		case sig := <-sigCh:
+			log.Printf("[daemon] received signal %v, initiating graceful shutdown...", sig)
+			close(shuttingDown)
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 
 	log.Printf("[daemon] starting bridge data_dir=%s default_ws=%s default_agent=%s",
 		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent)
-	return eng.Start(ctx)
+	err = eng.Start(ctx)
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer shutCancel()
+	eng.Shutdown(shutCtx)
+
+	select {
+	case <-shuttingDown:
+		return nil
+	default:
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
 }
 
 func runStatus(args []string) error {
