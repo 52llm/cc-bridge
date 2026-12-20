@@ -21,7 +21,7 @@ app_id = "${FEISHU_APP_ID}"
 app_secret = "${FEISHU_APP_SECRET}"
 # Who can talk to the bot. Empty = allow everyone (team mode); list open_id(s) for personal/restricted mode.
 allowed_users = ["${FEISHU_ALLOWED_USER}"]
-# Optional: restrict bridge-admin slash commands (/agent /model /effort /mode /ws /cd) and global /cron.
+# Optional: restrict bridge-admin slash commands (/agent /model /effort /mode /ws) and global /cron.
 # Empty = every allowed user is a bridge admin (personal mode).
 # admin_users = ["${FEISHU_ADMIN_USER}"]
 require_mention_in_group = true

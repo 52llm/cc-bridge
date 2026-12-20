@@ -303,7 +303,7 @@ func (c *Config) IsUserAllowed(senderID string) bool {
 }
 
 // IsBridgeAdmin returns true if senderID may execute bridge-level admin operations
-// (/agent, /model, /effort, /mode, /ws, /cd, global /cron).
+// (/agent, /model, /effort, /mode, /ws, global /cron).
 // When admin_users is empty, every allowed user is treated as a bridge admin (personal mode).
 func (c *Config) IsBridgeAdmin(senderID string) bool {
 	if !c.IsUserAllowed(senderID) {

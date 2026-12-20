@@ -254,20 +254,16 @@ func parseIMKeyToTarget(imKey string) types.Target {
 	return t
 }
 
-func (e *Engine) resolveWorkspace(imKey string, isAdmin bool) (config.WorkspaceConfig, string) {
+func (e *Engine) resolveWorkspace(imKey string, isAdmin bool) config.WorkspaceConfig {
 	if isAdmin {
-		wsName, customDir, found, err := e.store.GetChatWorkspace(imKey)
+		wsName, found, err := e.store.GetChatWorkspace(imKey)
 		if err == nil && found {
 			if ws, ok := e.cfg.Workspaces[wsName]; ok {
-				if customDir != "" {
-					return ws, customDir
-				}
-				return ws, ws.Path
+				return ws
 			}
 		}
 	}
-	ws := e.cfg.Workspaces[e.cfg.Bridge.DefaultWorkspace]
-	return ws, ws.Path
+	return e.cfg.Workspaces[e.cfg.Bridge.DefaultWorkspace]
 }
 
 func (e *Engine) HandleMessage(msg types.InboundMsg) {
@@ -308,13 +304,13 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 			proactiveNote = fmt.Sprintf("[引用定时推送: %s (工作区=%s)]\n%s", pctx.JobName, pctx.Workspace, truncate(pctx.Summary, 1500))
 			if isAdmin && pctx.Workspace != "" {
 				if _, exists := e.cfg.Workspaces[pctx.Workspace]; exists {
-					_ = e.store.SetChatWorkspace(imKey, pctx.Workspace, "")
+					_ = e.store.SetChatWorkspace(imKey, pctx.Workspace)
 				}
 			}
 		}
 	}
 
-	ws, workDir := e.resolveWorkspace(imKey, isAdmin)
+	ws := e.resolveWorkspace(imKey, isAdmin)
 	lockKey := fmt.Sprintf("%s|%s", imKey, ws.Name)
 
 	// Allow live steering only when the same sender sends a follow-up to their own in-flight turn.
@@ -348,7 +344,7 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 	}
 	defer func() { <-e.sem }()
 
-	e.executeUserTurn(msg, imKey, target, isAdmin, ws, workDir, lockKey, proactiveNote)
+	e.executeUserTurn(msg, imKey, target, isAdmin, ws, lockKey, proactiveNote)
 }
 
 func (e *Engine) executeUserTurn(
@@ -357,7 +353,6 @@ func (e *Engine) executeUserTurn(
 	target types.Target,
 	isAdmin bool,
 	ws config.WorkspaceConfig,
-	workDir string,
 	lockKey string,
 	proactiveNote string,
 ) {
@@ -419,7 +414,7 @@ func (e *Engine) executeUserTurn(
 		"CC_BRIDGE_WORKSPACE":   ws.Name,
 	}
 
-	res := e.runWithFallback(sess, msg.SenderID, isAdmin, imKey, target, ws, workDir, lockKey, prompt, images, turnEnv)
+	res := e.runWithFallback(sess, msg.SenderID, isAdmin, imKey, target, ws, lockKey, prompt, images, turnEnv)
 	if res.Err != nil {
 		log.Printf("[engine] turn failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.Err)
 		return
@@ -438,7 +433,6 @@ func (e *Engine) runWithFallback(
 	imKey string,
 	target types.Target,
 	ws config.WorkspaceConfig,
-	workDir string,
 	lockKey string,
 	prompt string,
 	images []string,
@@ -460,7 +454,7 @@ func (e *Engine) runWithFallback(
 		req := harness.TurnReq{
 			Prompt:          turnPrompt,
 			SessionID:       extSID,
-			WorkDir:         workDir,
+			WorkDir:         ws.Path,
 			Mode:            sess.Mode,
 			Model:           sess.Model,
 			ReasoningEffort: effort,
@@ -629,7 +623,7 @@ func formatCrossEngineContext(turns []types.Turn) string {
 
 func isAdminOnlyCommand(cmd string) bool {
 	switch cmd {
-	case "/agent", "/model", "/effort", "/mode", "/ws", "/cd":
+	case "/agent", "/model", "/effort", "/mode", "/ws":
 		return true
 	default:
 		return false
@@ -658,7 +652,7 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		return
 	}
 
-	ws, workDir := e.resolveWorkspace(imKey, isAdmin)
+	ws := e.resolveWorkspace(imKey, isAdmin)
 	lockKey := fmt.Sprintf("%s|%s", imKey, ws.Name)
 
 	switch cmd {
@@ -688,7 +682,7 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		e.activeMu.Unlock()
 
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "- **工作区**: `%s` (`%s`)\n", ws.Name, workDir)
+		fmt.Fprintf(&sb, "- **工作区**: `%s` (`%s`)\n", ws.Name, ws.Path)
 		if sess != nil {
 			model := valueOr(sess.Model, "default")
 			eff := sess.Effort
@@ -742,7 +736,6 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 			{"/effort <low|medium|high|xhigh|max|default>", "同会话内切换思考等级（别名 /think）", true},
 			{"/mode <ro|ws|full>", "切换当前会话权限模式", true},
 			{"/ws [group] / /ws use <name>", "查看或切换工作区", true},
-			{"/cd <abs_path>", "临时切换工作目录并重置会话", true},
 		}
 		for _, item := range cmds {
 			if item.admin && !isAdmin {
@@ -912,7 +905,7 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 				e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到工作区 `%s`。", targetWS), "orange")
 				return
 			}
-			_ = e.store.SetChatWorkspace(imKey, w.Name, "")
+			_ = e.store.SetChatWorkspace(imKey, w.Name)
 			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("📂 已切换到工作区 `%s`（`%s`，默认引擎 `%s`）。", w.Name, w.Path, w.Agent), "green")
 			return
 		}
@@ -922,20 +915,6 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		}
 		card := e.buildWorkspaceCard(ws.Name, filterGroup, imKey)
 		_, _ = e.platform.Send(context.Background(), target, types.OutboundMsg{RawCard: card})
-
-	case "/cd":
-		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/cd <绝对路径>`", "orange")
-			return
-		}
-		validPath, err := config.ValidateWorkspacePath(args[0])
-		if err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "路径校验未通过："+err.Error(), "red")
-			return
-		}
-		_ = e.store.SetChatWorkspace(imKey, ws.Name, validPath)
-		_, _ = e.store.CreateSession(imKey, ws.Name, ws.Agent, ws.Model, types.AccessMode(ws.Mode))
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("📁 已临时切换目录至 `%s` 并重置会话。", validPath), "green")
 
 	case "/cron":
 		e.handleCronSlash(args, msg.SenderID, imKey, target, isAdmin, ws)
@@ -1205,7 +1184,7 @@ func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*t
 			imKey = act.Platform + ":" + act.ChatID
 		}
 		if w, exists := e.cfg.Workspaces[targetWS]; exists && imKey != "" {
-			_ = e.store.SetChatWorkspace(imKey, w.Name, "")
+			_ = e.store.SetChatWorkspace(imKey, w.Name)
 			return &types.CardActionResp{
 				ToastType:    "success",
 				ToastContent: fmt.Sprintf("已切换至工作区 %s", w.Name),

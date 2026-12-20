@@ -20,7 +20,6 @@ const schemaSQL = `
 CREATE TABLE IF NOT EXISTS chat_state (
 	im_key           TEXT PRIMARY KEY,
 	active_workspace TEXT NOT NULL,
-	custom_workdir   TEXT NOT NULL DEFAULT '',
 	updated_at       TEXT NOT NULL
 );
 
@@ -155,26 +154,25 @@ func parseISO(raw string) time.Time {
 
 // --- chat_state ---
 
-func (s *Store) GetChatWorkspace(imKey string) (workspace string, customWorkdir string, found bool, err error) {
-	row := s.db.QueryRow(`SELECT active_workspace, custom_workdir FROM chat_state WHERE im_key = ?`, imKey)
-	if err := row.Scan(&workspace, &customWorkdir); err != nil {
+func (s *Store) GetChatWorkspace(imKey string) (workspace string, found bool, err error) {
+	row := s.db.QueryRow(`SELECT active_workspace FROM chat_state WHERE im_key = ?`, imKey)
+	if err := row.Scan(&workspace); err != nil {
 		if err == sql.ErrNoRows {
-			return "", "", false, nil
+			return "", false, nil
 		}
-		return "", "", false, err
+		return "", false, err
 	}
-	return workspace, customWorkdir, true, nil
+	return workspace, true, nil
 }
 
-func (s *Store) SetChatWorkspace(imKey, workspace, customWorkdir string) error {
+func (s *Store) SetChatWorkspace(imKey, workspace string) error {
 	_, err := s.db.Exec(
-		`INSERT INTO chat_state(im_key, active_workspace, custom_workdir, updated_at)
-		 VALUES(?, ?, ?, ?)
+		`INSERT INTO chat_state(im_key, active_workspace, updated_at)
+		 VALUES(?, ?, ?)
 		 ON CONFLICT(im_key) DO UPDATE SET
 		   active_workspace = excluded.active_workspace,
-		   custom_workdir   = excluded.custom_workdir,
 		   updated_at       = excluded.updated_at`,
-		imKey, workspace, customWorkdir, nowISO(),
+		imKey, workspace, nowISO(),
 	)
 	return err
 }
