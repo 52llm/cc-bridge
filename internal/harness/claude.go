@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -49,8 +50,8 @@ func (r *ClaudeRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle,
 		"-p", prompt,
 		"--output-format", "stream-json",
 		"--verbose",
-		"--permission-mode", mapClaudePermissionMode(req.Mode),
 	}
+	args = append(args, buildClaudePermissionArgs(req.Mode, os.Geteuid() == 0)...)
 	if req.SessionID != "" {
 		args = append(args, "--resume", req.SessionID)
 	}
@@ -298,14 +299,21 @@ func (r *ClaudeRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle,
 	}, nil
 }
 
-func mapClaudePermissionMode(mode types.AccessMode) string {
+func buildClaudePermissionArgs(mode types.AccessMode, isRoot bool) []string {
 	switch mode {
 	case types.ModeReadOnly:
-		return "plan"
+		return []string{"--permission-mode", "plan"}
 	case types.ModeFull:
-		return "bypassPermissions"
+		// Claude Code refuses --permission-mode bypassPermissions when running as root.
+		if isRoot {
+			return []string{
+				"--permission-mode", "acceptEdits",
+				"--allowedTools", "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,Skill",
+			}
+		}
+		return []string{"--permission-mode", "bypassPermissions"}
 	default:
-		return "acceptEdits"
+		return []string{"--permission-mode", "acceptEdits"}
 	}
 }
 
