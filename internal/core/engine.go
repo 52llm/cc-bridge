@@ -415,15 +415,47 @@ func (e *Engine) executeUserTurn(
 	}
 
 	res := e.runWithFallback(sess, msg.SenderID, isAdmin, imKey, target, ws, lockKey, prompt, images, turnEnv)
+	if res.Err == nil && res.SessionID != "" && res.SessionID != sess.ExternalSID {
+		_ = e.store.UpdateSessionExternalSID(sess.ID, res.SessionID)
+	}
+	_ = e.store.AppendTurnRecord(buildTurnRecord(sess.ID, imKey, ws.Name, sess.Agent, msg.SenderID, "im", msg.Text, res))
 	if res.Err != nil {
 		log.Printf("[engine] turn failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.Err)
 		return
 	}
+}
 
-	if res.SessionID != "" && res.SessionID != sess.ExternalSID {
-		_ = e.store.UpdateSessionExternalSID(sess.ID, res.SessionID)
+func buildTurnRecord(sessionID, imKey, workspace, agent, senderID, trigger, userText string, res StreamResult) types.Turn {
+	status := "ok"
+	errText := ""
+	if res.Err != nil {
+		errText = res.Err.Error()
+		if errors.Is(res.Err, context.Canceled) || strings.Contains(errText, "已中断") {
+			status = "aborted"
+		} else {
+			status = "error"
+		}
 	}
-	_ = e.store.AppendTurn(sess.ID, imKey, ws.Name, sess.Agent, msg.Text, res.FinalText)
+	rec := types.Turn{
+		SessionID:     sessionID,
+		IMKey:         imKey,
+		Workspace:     workspace,
+		Agent:         agent,
+		SenderID:      senderID,
+		Trigger:       trigger,
+		Status:        status,
+		DurationMs:    res.Duration.Milliseconds(),
+		ToolCalls:     res.ToolCalls,
+		ErrorText:     truncate(errText, 500),
+		UserText:      userText,
+		AssistantText: res.FinalText,
+	}
+	if res.Usage != nil {
+		rec.InputTokens = res.Usage.InputTokens
+		rec.CachedTokens = res.Usage.CachedTokens
+		rec.OutputTokens = res.Usage.OutputTokens
+	}
+	return rec
 }
 
 func (e *Engine) runWithFallback(
@@ -1125,6 +1157,7 @@ func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, str
 	handle, err := runner.StartTurn(runCtx, req)
 	if err != nil {
 		cancel()
+		_ = e.store.AppendTurnRecord(buildTurnRecord("cron:"+job.ID, job.TargetIMKey, ws.Name, agentName, senderID, "cron", job.Prompt, StreamResult{Err: err}))
 		return "", "", err
 	}
 
@@ -1163,20 +1196,49 @@ func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, str
 		},
 	)
 	res := renderer.Consume(runCtx, handle.Events)
+	_ = e.store.AppendTurnRecord(buildTurnRecord("cron:"+job.ID, job.TargetIMKey, ws.Name, agentName, senderID, "cron", job.Prompt, res))
 	return res.FinalText, res.SentMsgID, res.Err
 }
 
 // --- Interactive Card Callbacks ---
 
+func cardActionType(val map[string]any) string {
+	for _, key := range []string{"bridge_action", "action", "type", "op"} {
+		if s, ok := val[key].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return "card_action"
+}
+
 func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*types.CardActionResp, error) {
+	startedAt := time.Now()
+	actionType := cardActionType(act.Value)
+	record := func(resp *types.CardActionResp, errText string) (*types.CardActionResp, error) {
+		toastType := ""
+		if resp != nil {
+			toastType = resp.ToastType
+		}
+		_ = e.store.AppendCardAction(types.CardActionAudit{
+			Operator:   act.Operator,
+			ChatID:     act.ChatID,
+			MessageID:  act.MessageID,
+			ActionType: actionType,
+			ToastType:  toastType,
+			DurationMs: time.Since(startedAt).Milliseconds(),
+			ErrorText:  truncate(errText, 500),
+		})
+		return resp, nil
+	}
+
 	if !e.cfg.IsUserAllowed(act.Operator) {
-		return &types.CardActionResp{ToastType: "error", ToastContent: "未授权用户"}, nil
+		return record(&types.CardActionResp{ToastType: "error", ToastContent: "未授权用户"}, "unauthorized user")
 	}
 
 	// 1. Built-in bridge workspace switch button.
 	if ba, _ := act.Value["bridge_action"].(string); ba == "ws_use" {
 		if !e.cfg.IsBridgeAdmin(act.Operator) {
-			return &types.CardActionResp{ToastType: "warning", ToastContent: "仅桥接管理员可切换工作区"}, nil
+			return record(&types.CardActionResp{ToastType: "warning", ToastContent: "仅桥接管理员可切换工作区"}, "non-admin ws_use")
 		}
 		targetWS, _ := act.Value["workspace"].(string)
 		imKey, _ := act.Value["im_key"].(string)
@@ -1185,18 +1247,18 @@ func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*t
 		}
 		if w, exists := e.cfg.Workspaces[targetWS]; exists && imKey != "" {
 			_ = e.store.SetChatWorkspace(imKey, w.Name)
-			return &types.CardActionResp{
+			return record(&types.CardActionResp{
 				ToastType:    "success",
 				ToastContent: fmt.Sprintf("已切换至工作区 %s", w.Name),
 				Card:         e.buildWorkspaceCard(w.Name, "", imKey),
-			}, nil
+			}, "")
 		}
-		return &types.CardActionResp{ToastType: "error", ToastContent: "无效的工作区"}, nil
+		return record(&types.CardActionResp{ToastType: "error", ToastContent: "无效的工作区"}, "invalid workspace")
 	}
 
 	// 2. External card action hook: forward verified operator identity to business handler.
 	if len(e.cfg.Hooks.CardActionCommand) == 0 {
-		return &types.CardActionResp{ToastType: "warning", ToastContent: "未配置卡片回调处理器"}, nil
+		return record(&types.CardActionResp{ToastType: "warning", ToastContent: "未配置卡片回调处理器"}, "no card hook configured")
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -1228,16 +1290,18 @@ func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*t
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		log.Printf("[engine] card hook failed: err=%v stderr=%s", err, strings.TrimSpace(stderr.String()))
-		return &types.CardActionResp{ToastType: "error", ToastContent: "回调处理失败，请查看服务日志"}, nil
+		errMsg := fmt.Sprintf("err=%v stderr=%s", err, strings.TrimSpace(stderr.String()))
+		log.Printf("[engine] card hook failed: %s", errMsg)
+		return record(&types.CardActionResp{ToastType: "error", ToastContent: "回调处理失败，请查看服务日志"}, errMsg)
 	}
 
 	var hookResp types.CardActionResp
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &hookResp); err != nil {
+		errMsg := fmt.Sprintf("invalid json: %v", err)
 		log.Printf("[engine] invalid card hook json: %v raw=%s", err, stdout.String())
-		return &types.CardActionResp{ToastType: "error", ToastContent: "回调返回格式异常"}, nil
+		return record(&types.CardActionResp{ToastType: "error", ToastContent: "回调返回格式异常"}, errMsg)
 	}
-	return &hookResp, nil
+	return record(&hookResp, "")
 }
 
 func (e *Engine) buildWorkspaceCard(activeWS, filterGroup, imKey string) map[string]any {

@@ -2,9 +2,11 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/52llm/cc-bridge/internal/types"
@@ -40,16 +42,39 @@ CREATE INDEX IF NOT EXISTS idx_sessions_ws_lookup
 	ON sessions(im_key, workspace, is_active, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS turns (
-	id             INTEGER PRIMARY KEY AUTOINCREMENT,
-	session_id     TEXT NOT NULL,
-	im_key         TEXT NOT NULL,
-	workspace      TEXT NOT NULL,
-	agent          TEXT NOT NULL,
-	user_text      TEXT NOT NULL,
-	assistant_text TEXT NOT NULL,
-	created_at     TEXT NOT NULL
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id      TEXT NOT NULL,
+	im_key          TEXT NOT NULL,
+	workspace       TEXT NOT NULL,
+	agent           TEXT NOT NULL,
+	sender_id       TEXT NOT NULL DEFAULT '',
+	trigger         TEXT NOT NULL DEFAULT 'im',
+	status          TEXT NOT NULL DEFAULT 'ok',
+	duration_ms     INTEGER NOT NULL DEFAULT 0,
+	input_tokens    INTEGER NOT NULL DEFAULT 0,
+	cached_tokens   INTEGER NOT NULL DEFAULT 0,
+	output_tokens   INTEGER NOT NULL DEFAULT 0,
+	tool_calls_json TEXT NOT NULL DEFAULT '[]',
+	error_text      TEXT NOT NULL DEFAULT '',
+	user_text       TEXT NOT NULL,
+	assistant_text  TEXT NOT NULL,
+	created_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turns_ws ON turns(im_key, workspace, id DESC);
+CREATE INDEX IF NOT EXISTS idx_turns_created ON turns(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS card_actions (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	operator    TEXT NOT NULL DEFAULT '',
+	chat_id     TEXT NOT NULL DEFAULT '',
+	message_id  TEXT NOT NULL DEFAULT '',
+	action_type TEXT NOT NULL DEFAULT '',
+	toast_type  TEXT NOT NULL DEFAULT '',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	error_text  TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_card_actions_created ON card_actions(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS cron_jobs (
 	id            TEXT PRIMARY KEY,
@@ -93,6 +118,24 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// OpenReadOnly opens an existing SQLite database in read-only mode without schema mutations.
+func OpenReadOnly(dbPath string) (*Store, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf("stat sqlite db: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite readonly: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite readonly: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
 func hasColumn(db *sql.DB, table, column string) (bool, error) {
 	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
@@ -116,18 +159,32 @@ func hasColumn(db *sql.DB, table, column string) (bool, error) {
 }
 
 func migrateSchema(db *sql.DB) error {
-	if ok, err := hasColumn(db, "sessions", "effort"); err != nil {
-		return err
-	} else if !ok {
-		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''`); err != nil {
+	migrations := []struct {
+		table  string
+		column string
+		ddl    string
+	}{
+		{"sessions", "effort", `ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''`},
+		{"cron_jobs", "owner_id", `ALTER TABLE cron_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`},
+		{"turns", "sender_id", `ALTER TABLE turns ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''`},
+		{"turns", "trigger", `ALTER TABLE turns ADD COLUMN trigger TEXT NOT NULL DEFAULT 'im'`},
+		{"turns", "status", `ALTER TABLE turns ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'`},
+		{"turns", "duration_ms", `ALTER TABLE turns ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0`},
+		{"turns", "input_tokens", `ALTER TABLE turns ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"turns", "cached_tokens", `ALTER TABLE turns ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"turns", "output_tokens", `ALTER TABLE turns ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`},
+		{"turns", "tool_calls_json", `ALTER TABLE turns ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'`},
+		{"turns", "error_text", `ALTER TABLE turns ADD COLUMN error_text TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, m := range migrations {
+		ok, err := hasColumn(db, m.table, m.column)
+		if err != nil {
 			return err
 		}
-	}
-	if ok, err := hasColumn(db, "cron_jobs", "owner_id"); err != nil {
-		return err
-	} else if !ok {
-		if _, err := db.Exec(`ALTER TABLE cron_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
+		if !ok {
+			if _, err := db.Exec(m.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -363,23 +420,94 @@ func (s *Store) UpdateSessionMode(id string, mode types.AccessMode) error {
 
 // --- turns ---
 
+type TurnFilter struct {
+	Workspace string
+	SessionID string
+	Trigger   string
+	Status    string
+	Since     time.Time
+	Limit     int
+}
+
 func (s *Store) AppendTurn(sessionID, imKey, workspace, agent, userText, assistantText string) error {
+	return s.AppendTurnRecord(types.Turn{
+		SessionID:     sessionID,
+		IMKey:         imKey,
+		Workspace:     workspace,
+		Agent:         agent,
+		Trigger:       "im",
+		Status:        "ok",
+		UserText:      userText,
+		AssistantText: assistantText,
+	})
+}
+
+func (s *Store) AppendTurnRecord(t types.Turn) error {
+	trigger := strings.TrimSpace(t.Trigger)
+	if trigger == "" {
+		trigger = "im"
+	}
+	status := strings.TrimSpace(t.Status)
+	if status == "" {
+		status = "ok"
+	}
+	toolsJSON := "[]"
+	if len(t.ToolCalls) > 0 {
+		if b, err := json.Marshal(t.ToolCalls); err == nil {
+			toolsJSON = string(b)
+		}
+	}
+	createdAt := nowISO()
+	if !t.CreatedAt.IsZero() {
+		createdAt = t.CreatedAt.UTC().Format(time.RFC3339)
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO turns(session_id, im_key, workspace, agent, user_text, assistant_text, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		sessionID, imKey, workspace, agent, userText, assistantText, nowISO(),
+		`INSERT INTO turns(
+			session_id, im_key, workspace, agent,
+			sender_id, trigger, status, duration_ms,
+			input_tokens, cached_tokens, output_tokens, tool_calls_json, error_text,
+			user_text, assistant_text, created_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.SessionID, t.IMKey, t.Workspace, t.Agent,
+		t.SenderID, trigger, status, t.DurationMs,
+		t.InputTokens, t.CachedTokens, t.OutputTokens, toolsJSON, t.ErrorText,
+		t.UserText, t.AssistantText, createdAt,
 	)
 	return err
 }
+
+func scanTurn(row interface{ Scan(...any) error }) (types.Turn, error) {
+	var t types.Turn
+	var toolsRaw, createdRaw string
+	if err := row.Scan(
+		&t.ID, &t.SessionID, &t.IMKey, &t.Workspace, &t.Agent,
+		&t.SenderID, &t.Trigger, &t.Status, &t.DurationMs,
+		&t.InputTokens, &t.CachedTokens, &t.OutputTokens, &toolsRaw, &t.ErrorText,
+		&t.UserText, &t.AssistantText, &createdRaw,
+	); err != nil {
+		return types.Turn{}, err
+	}
+	if strings.TrimSpace(toolsRaw) != "" && toolsRaw != "[]" {
+		_ = json.Unmarshal([]byte(toolsRaw), &t.ToolCalls)
+	}
+	t.CreatedAt = parseISO(createdRaw)
+	return t, nil
+}
+
+const selectTurnCols = `id, session_id, im_key, workspace, agent,
+	sender_id, trigger, status, duration_ms,
+	input_tokens, cached_tokens, output_tokens, tool_calls_json, error_text,
+	user_text, assistant_text, created_at`
 
 func (s *Store) RecentTurns(imKey, workspace string, limit int) ([]types.Turn, error) {
 	if limit <= 0 {
 		limit = 5
 	}
 	rows, err := s.db.Query(
-		`SELECT id, session_id, im_key, workspace, agent, user_text, assistant_text, created_at
+		`SELECT `+selectTurnCols+`
 		 FROM turns
 		 WHERE im_key = ? AND workspace = ?
+		   AND trigger IN ('', 'im') AND status IN ('', 'ok')
 		 ORDER BY id DESC LIMIT ?`,
 		imKey, workspace, limit,
 	)
@@ -390,12 +518,10 @@ func (s *Store) RecentTurns(imKey, workspace string, limit int) ([]types.Turn, e
 
 	var rev []types.Turn
 	for rows.Next() {
-		var t types.Turn
-		var createdRaw string
-		if err := rows.Scan(&t.ID, &t.SessionID, &t.IMKey, &t.Workspace, &t.Agent, &t.UserText, &t.AssistantText, &createdRaw); err != nil {
+		t, err := scanTurn(rows)
+		if err != nil {
 			return nil, err
 		}
-		t.CreatedAt = parseISO(createdRaw)
 		rev = append(rev, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -414,9 +540,10 @@ func (s *Store) RecentForeignTurnsAfterSession(sessionID, imKey, workspace strin
 		limit = 5
 	}
 	rows, err := s.db.Query(
-		`SELECT id, session_id, im_key, workspace, agent, user_text, assistant_text, created_at
+		`SELECT `+selectTurnCols+`
 		 FROM turns
 		 WHERE im_key = ? AND workspace = ? AND session_id != ?
+		   AND trigger IN ('', 'im') AND status IN ('', 'ok')
 		   AND id > COALESCE((SELECT MAX(id) FROM turns WHERE session_id = ?), 0)
 		 ORDER BY id DESC LIMIT ?`,
 		imKey, workspace, sessionID, sessionID, limit,
@@ -428,12 +555,10 @@ func (s *Store) RecentForeignTurnsAfterSession(sessionID, imKey, workspace strin
 
 	var rev []types.Turn
 	for rows.Next() {
-		var t types.Turn
-		var createdRaw string
-		if err := rows.Scan(&t.ID, &t.SessionID, &t.IMKey, &t.Workspace, &t.Agent, &t.UserText, &t.AssistantText, &createdRaw); err != nil {
+		t, err := scanTurn(rows)
+		if err != nil {
 			return nil, err
 		}
-		t.CreatedAt = parseISO(createdRaw)
 		rev = append(rev, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -443,6 +568,101 @@ func (s *Store) RecentForeignTurnsAfterSession(sessionID, imKey, workspace strin
 		rev[i], rev[j] = rev[j], rev[i]
 	}
 	return rev, nil
+}
+
+// QueryTurns lists recorded turns in reverse chronological order with optional filters.
+func (s *Store) QueryTurns(f TurnFilter) ([]types.Turn, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	var conds []string
+	var args []any
+	if ws := strings.TrimSpace(f.Workspace); ws != "" {
+		conds = append(conds, "workspace = ?")
+		args = append(args, ws)
+	}
+	if sid := strings.TrimSpace(f.SessionID); sid != "" {
+		conds = append(conds, "session_id = ?")
+		args = append(args, sid)
+	}
+	if trig := strings.TrimSpace(f.Trigger); trig != "" {
+		conds = append(conds, "trigger = ?")
+		args = append(args, trig)
+	}
+	if st := strings.TrimSpace(f.Status); st != "" {
+		conds = append(conds, "status = ?")
+		args = append(args, st)
+	}
+	if !f.Since.IsZero() {
+		conds = append(conds, "created_at >= ?")
+		args = append(args, f.Since.UTC().Format(time.RFC3339))
+	}
+
+	q := `SELECT ` + selectTurnCols + ` FROM turns`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []types.Turn
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, t)
+	}
+	return list, rows.Err()
+}
+
+// --- card_actions ---
+
+func (s *Store) AppendCardAction(a types.CardActionAudit) error {
+	createdAt := nowISO()
+	if !a.CreatedAt.IsZero() {
+		createdAt = a.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO card_actions(operator, chat_id, message_id, action_type, toast_type, duration_ms, error_text, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.Operator, a.ChatID, a.MessageID, a.ActionType, a.ToastType, a.DurationMs, a.ErrorText, createdAt,
+	)
+	return err
+}
+
+func (s *Store) ListCardActions(limit int) ([]types.CardActionAudit, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(
+		`SELECT id, operator, chat_id, message_id, action_type, toast_type, duration_ms, error_text, created_at
+		 FROM card_actions ORDER BY id DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []types.CardActionAudit
+	for rows.Next() {
+		var a types.CardActionAudit
+		var createdRaw string
+		if err := rows.Scan(&a.ID, &a.Operator, &a.ChatID, &a.MessageID, &a.ActionType, &a.ToastType, &a.DurationMs, &a.ErrorText, &createdRaw); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = parseISO(createdRaw)
+		list = append(list, a)
+	}
+	return list, rows.Err()
 }
 
 // --- cron_jobs ---

@@ -118,15 +118,41 @@ type Session struct {
 	UpdatedAt   time.Time
 }
 
+type ToolCall struct {
+	Name   string `json:"name"`
+	Status string `json:"status,omitempty"` // "done" | "started" | "info"
+}
+
 type Turn struct {
-	ID            int64
-	SessionID     string
-	IMKey         string
-	Workspace     string
-	Agent         string
-	UserText      string
-	AssistantText string
-	CreatedAt     time.Time
+	ID            int64      `json:"id"`
+	SessionID     string     `json:"session_id"`
+	IMKey         string     `json:"im_key"`
+	Workspace     string     `json:"workspace"`
+	Agent         string     `json:"agent"`
+	SenderID      string     `json:"sender_id,omitempty"`
+	Trigger       string     `json:"trigger"` // "im" | "cron"
+	Status        string     `json:"status"`  // "ok" | "error" | "aborted"
+	DurationMs    int64      `json:"duration_ms"`
+	InputTokens   int64      `json:"input_tokens,omitempty"`
+	CachedTokens  int64      `json:"cached_tokens,omitempty"`
+	OutputTokens  int64      `json:"output_tokens,omitempty"`
+	ToolCalls     []ToolCall `json:"tool_calls,omitempty"`
+	ErrorText     string     `json:"error_text,omitempty"`
+	UserText      string     `json:"user_text"`
+	AssistantText string     `json:"assistant_text"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+type CardActionAudit struct {
+	ID         int64     `json:"id"`
+	Operator   string    `json:"operator"`
+	ChatID     string    `json:"chat_id"`
+	MessageID  string    `json:"message_id"`
+	ActionType string    `json:"action_type"`
+	ToastType  string    `json:"toast_type"`
+	DurationMs int64     `json:"duration_ms"`
+	ErrorText  string    `json:"error_text,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 type CronJob struct {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/52llm/cc-bridge/internal/types"
 )
@@ -121,6 +122,16 @@ func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 		enabled INTEGER NOT NULL DEFAULT 1,
 		last_run_at TEXT NOT NULL DEFAULT '',
 		last_status TEXT NOT NULL DEFAULT ''
+	);
+	CREATE TABLE turns (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL,
+		im_key TEXT NOT NULL,
+		workspace TEXT NOT NULL,
+		agent TEXT NOT NULL,
+		user_text TEXT NOT NULL,
+		assistant_text TEXT NOT NULL,
+		created_at TEXT NOT NULL
 	);`)
 	if err != nil {
 		t.Fatalf("create legacy tables: %v", err)
@@ -181,5 +192,86 @@ func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 	deltaEmpty, err := st.RecentForeignTurnsAfterSession(codexSess.ID, "feishu:oc_1", "demo", 5)
 	if err != nil || len(deltaEmpty) != 0 {
 		t.Fatalf("expected empty delta after same-engine turn, got %+v err=%v", deltaEmpty, err)
+	}
+
+	// Structured turn records: error & cron turns should be queryable via QueryTurns
+	// but excluded from interactive RecentTurns context resumption.
+	now := time.Now().UTC()
+	if err := st.AppendTurnRecord(types.Turn{
+		SessionID:     codexSess.ID,
+		IMKey:         "feishu:oc_1",
+		Workspace:     "demo",
+		Agent:         "codex",
+		SenderID:      "ou_u1",
+		Trigger:       "im",
+		Status:        "error",
+		DurationMs:    1230,
+		InputTokens:   500,
+		CachedTokens:  200,
+		OutputTokens:  50,
+		ToolCalls:     []types.ToolCall{{Name: "Bash", Status: "done"}},
+		ErrorText:     "timeout",
+		UserText:      "broken query",
+		AssistantText: "",
+		CreatedAt:     now,
+	}); err != nil {
+		t.Fatalf("AppendTurnRecord error turn: %v", err)
+	}
+	if err := st.AppendTurnRecord(types.Turn{
+		SessionID:     "cron:job1",
+		IMKey:         "feishu:oc_1",
+		Workspace:     "demo",
+		Agent:         "claude",
+		SenderID:      "ou_u1",
+		Trigger:       "cron",
+		Status:        "ok",
+		DurationMs:    840,
+		ToolCalls:     []types.ToolCall{{Name: "Read", Status: "done"}, {Name: "Bash", Status: "done"}},
+		UserText:      "daily check",
+		AssistantText: "all green",
+		CreatedAt:     now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("AppendTurnRecord cron turn: %v", err)
+	}
+
+	recentIM, err := st.RecentTurns("feishu:oc_1", "demo", 10)
+	if err != nil {
+		t.Fatalf("RecentTurns: %v", err)
+	}
+	for _, rt := range recentIM {
+		if rt.Trigger != "im" || rt.Status != "ok" {
+			t.Fatalf("RecentTurns leaked non-im or failed turn: %+v", rt)
+		}
+	}
+
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer ro.Close()
+
+	cronTurns, err := ro.QueryTurns(TurnFilter{Workspace: "demo", Trigger: "cron", Limit: 10})
+	if err != nil || len(cronTurns) != 1 || len(cronTurns[0].ToolCalls) != 2 || cronTurns[0].DurationMs != 840 {
+		t.Fatalf("QueryTurns cron unexpected: %+v err=%v", cronTurns, err)
+	}
+	errTurns, err := ro.QueryTurns(TurnFilter{Status: "error", Limit: 10})
+	if err != nil || len(errTurns) != 1 || errTurns[0].ErrorText != "timeout" || errTurns[0].InputTokens != 500 {
+		t.Fatalf("QueryTurns error unexpected: %+v err=%v", errTurns, err)
+	}
+
+	// Card action audit
+	if err := st.AppendCardAction(types.CardActionAudit{
+		Operator:   "ou_admin",
+		ChatID:     "oc_1",
+		MessageID:  "om_1",
+		ActionType: "ws_use",
+		ToastType:  "success",
+		DurationMs: 12,
+	}); err != nil {
+		t.Fatalf("AppendCardAction: %v", err)
+	}
+	audits, err := ro.ListCardActions(5)
+	if err != nil || len(audits) != 1 || audits[0].ActionType != "ws_use" || audits[0].ToastType != "success" {
+		t.Fatalf("ListCardActions unexpected: %+v err=%v", audits, err)
 	}
 }

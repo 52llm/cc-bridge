@@ -12,12 +12,13 @@ import (
 )
 
 type StreamResult struct {
-	SessionID  string
-	FinalText  string
-	SentMsgID  string
-	Usage      *types.Usage
-	Err        error
-	Duration   time.Duration
+	SessionID string
+	FinalText string
+	SentMsgID string
+	Usage     *types.Usage
+	ToolCalls []types.ToolCall
+	Err       error
+	Duration  time.Duration
 }
 
 type RenderOptions struct {
@@ -66,7 +67,9 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		lastFlush   time.Time
 		toolHistory []string
 		activeTool  string
+		toolCalls   []types.ToolCall
 	)
+	const maxRecordedToolCalls = 100
 
 	sendOrUpdate := func(md, template string, force bool) {
 		if !force && !dirty {
@@ -162,6 +165,34 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 					}
 				}
 			case types.EventTool:
+				if name := strings.TrimSpace(ev.ToolName); name != "" {
+					switch ev.ToolState {
+					case "start":
+						if len(toolCalls) < maxRecordedToolCalls {
+							toolCalls = append(toolCalls, types.ToolCall{Name: name, Status: "started"})
+						}
+					case "done":
+						matched := false
+						for i := len(toolCalls) - 1; i >= 0; i-- {
+							if toolCalls[i].Name == name && toolCalls[i].Status == "started" {
+								toolCalls[i].Status = "done"
+								matched = true
+								break
+							}
+						}
+						if !matched && len(toolCalls) < maxRecordedToolCalls {
+							toolCalls = append(toolCalls, types.ToolCall{Name: name, Status: "done"})
+						}
+					default:
+						if len(toolCalls) < maxRecordedToolCalls {
+							st := strings.TrimSpace(ev.ToolState)
+							if st == "" {
+								st = "info"
+							}
+							toolCalls = append(toolCalls, types.ToolCall{Name: name, Status: st})
+						}
+					}
+				}
 				if r.stream && r.showTools {
 					switch ev.ToolState {
 					case "start":
@@ -234,6 +265,7 @@ FINISH:
 			FinalText: finalText,
 			SentMsgID: cardMsgID,
 			Usage:     lastUsage,
+			ToolCalls: toolCalls,
 			Err:       finalErr,
 			Duration:  dur,
 		}
@@ -260,6 +292,7 @@ FINISH:
 		FinalText: finalText,
 		SentMsgID: cardMsgID,
 		Usage:     lastUsage,
+		ToolCalls: toolCalls,
 		Duration:  dur,
 	}
 }

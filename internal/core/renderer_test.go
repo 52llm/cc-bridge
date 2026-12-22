@@ -67,4 +67,7 @@ func TestNonStreamingRendererSendsOnlyFinalAnswer(t *testing.T) {
 	if strings.Contains(md, "运行 `ls`") || strings.Contains(md, "我先检查一下") {
 		t.Fatalf("tool or intermediate commentary leaked into final card: %q", md)
 	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].Name != "运行 `ls`" || res.ToolCalls[0].Status != "done" {
+		t.Fatalf("expected structured ToolCalls even in non-streaming mode, got %+v", res.ToolCalls)
+	}
 }

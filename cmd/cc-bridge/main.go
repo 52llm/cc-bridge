@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +44,8 @@ func main() {
 		err = runCron(args)
 	case "status":
 		err = runStatus(args)
+	case "turns":
+		err = runTurns(args)
 	case "doctor":
 		err = runDoctor(args)
 	case "-h", "--help", "help":
@@ -67,6 +70,7 @@ Usage:
   cc-bridge send [--session <im_key>] [--title <t>] [--text <md>] [--image <path>] [--file <path>]
   cc-bridge cron <list|add|del|pause|resume|run> [flags]
   cc-bridge status [--config <config.toml>] [--sock <path>] [--json]
+  cc-bridge turns [--config <config.toml>] [--db <path>] [--ws <name>] [--session <id>] [--trigger im|cron] [--status ok|error|aborted] [--since 7d|24h|YYYY-MM-DD] [--limit 20] [--json]
   cc-bridge doctor --config <config.toml> [--sync-skills] [--check-ws]
 `)
 }
@@ -313,6 +317,125 @@ func runCron(args []string) error {
 	default:
 		return fmt.Errorf("unknown cron subcommand: %s", sub)
 	}
+}
+
+func runTurns(args []string) error {
+	fs := flag.NewFlagSet("turns", flag.ExitOnError)
+	cfgPath := fs.String("config", os.Getenv("CC_BRIDGE_CONFIG"), "path to config.toml")
+	dbPath := fs.String("db", "", "direct path to cc-bridge.db (overrides --config)")
+	ws := fs.String("ws", "", "filter by workspace")
+	sessionID := fs.String("session", "", "filter by session_id")
+	trigger := fs.String("trigger", "", "filter by trigger (im | cron)")
+	status := fs.String("status", "", "filter by status (ok | error | aborted)")
+	sinceRaw := fs.String("since", "", "filter turns since duration or date (e.g. 7d, 24h, 2026-12-20)")
+	limit := fs.Int("limit", 20, "max rows to return")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolvedDB := strings.TrimSpace(*dbPath)
+	if resolvedDB == "" {
+		cp := strings.TrimSpace(*cfgPath)
+		if cp == "" {
+			cp = "config.toml"
+		}
+		cfg, err := config.Load(cp)
+		if err != nil {
+			return fmt.Errorf("load config %s (or pass --db): %w", cp, err)
+		}
+		resolvedDB = cfg.DBPath()
+	}
+
+	sinceTime, err := parseSinceArg(*sinceRaw)
+	if err != nil {
+		return err
+	}
+
+	st, err := store.OpenReadOnly(resolvedDB)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	turns, err := st.QueryTurns(store.TurnFilter{
+		Workspace: *ws,
+		SessionID: *sessionID,
+		Trigger:   *trigger,
+		Status:    *status,
+		Since:     sinceTime,
+		Limit:     *limit,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(turns)
+	}
+
+	if len(turns) == 0 {
+		fmt.Println("(0 turns)")
+		return nil
+	}
+	for _, t := range turns {
+		var toolNames []string
+		for _, tc := range t.ToolCalls {
+			toolNames = append(toolNames, tc.Name)
+		}
+		toolsStr := "-"
+		if len(toolNames) > 0 {
+			if len(toolNames) > 6 {
+				toolsStr = fmt.Sprintf("%s (+%d)", strings.Join(toolNames[:6], ","), len(toolNames)-6)
+			} else {
+				toolsStr = strings.Join(toolNames, ",")
+			}
+		}
+		preview := strings.ReplaceAll(strings.TrimSpace(t.UserText), "\n", " ")
+		runes := []rune(preview)
+		if len(runes) > 80 {
+			preview = string(runes[:80]) + "…"
+		}
+		fmt.Printf("#%d %s [%s/%s] ws=%s agent=%s %.1fs in=%d(cached=%d)/out=%d tools=%s\n",
+			t.ID, t.CreatedAt.Local().Format("2006-01-02 15:04:05"),
+			t.Trigger, t.Status, t.Workspace, t.Agent,
+			float64(t.DurationMs)/1000.0,
+			t.InputTokens, t.CachedTokens, t.OutputTokens, toolsStr,
+		)
+		if preview != "" {
+			fmt.Printf("   Q: %s\n", preview)
+		}
+		if t.ErrorText != "" {
+			fmt.Printf("   ERR: %s\n", t.ErrorText)
+		}
+	}
+	return nil
+}
+
+func parseSinceArg(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if strings.HasSuffix(s, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil || days <= 0 {
+			return time.Time{}, fmt.Errorf("invalid --since value %q", raw)
+		}
+		return time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour), nil
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return time.Now().UTC().Add(-d), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid --since value %q (use e.g. 7d, 24h, 2026-12-20, or RFC3339)", raw)
 }
 
 func runDoctor(args []string) error {
