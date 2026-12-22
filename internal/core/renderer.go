@@ -12,18 +12,20 @@ import (
 )
 
 type StreamResult struct {
-	SessionID string
-	FinalText string
-	SentMsgID string
-	Usage     *types.Usage
-	ToolCalls []types.ToolCall
-	Err       error
-	Duration  time.Duration
+	SessionID  string
+	FinalText  string
+	SentMsgID  string
+	Usage      *types.Usage
+	ToolCalls  []types.ToolCall
+	Suppressed bool
+	Err        error
+	Duration   time.Duration
 }
 
 type RenderOptions struct {
 	Stream         bool
 	ShowTools      bool
+	AllowSilent    bool
 	UpdateInterval time.Duration
 }
 
@@ -34,6 +36,7 @@ type StreamRenderer struct {
 	agentLabel     string
 	stream         bool
 	showTools      bool
+	allowSilent    bool
 	updateInterval time.Duration
 }
 
@@ -42,15 +45,32 @@ func NewStreamRenderer(platform im.Platform, target types.Target, title, agentLa
 	if interval <= 0 {
 		interval = 400 * time.Millisecond
 	}
+	stream := opts.Stream
+	if opts.AllowSilent {
+		// Suppress mid-turn progress cards so silent cron runs never emit orphan messages.
+		stream = false
+	}
 	return &StreamRenderer{
 		platform:       platform,
 		target:         target,
 		title:          title,
 		agentLabel:     agentLabel,
-		stream:         opts.Stream,
+		stream:         stream,
 		showTools:      opts.ShowTools,
+		allowSilent:    opts.AllowSilent,
 		updateInterval: interval,
 	}
+}
+
+func isSilentOutput(text string) bool {
+	cleaned := strings.Trim(strings.TrimSpace(text), "`\"' \t\r\n")
+	if cleaned == "" {
+		return true
+	}
+	return strings.EqualFold(cleaned, "NO_ALERT") ||
+		strings.EqualFold(cleaned, "[NO_ALERT]") ||
+		strings.EqualFold(cleaned, "SILENT") ||
+		strings.EqualFold(cleaned, "[SILENT]")
 }
 
 // Consume drains the harness event stream, throttles in-place Card 2.0 updates, and returns the final result.
@@ -268,6 +288,18 @@ FINISH:
 			ToolCalls: toolCalls,
 			Err:       finalErr,
 			Duration:  dur,
+		}
+	}
+
+	if r.allowSilent && isSilentOutput(finalText) {
+		return StreamResult{
+			SessionID:  sessionID,
+			FinalText:  finalText,
+			SentMsgID:  cardMsgID,
+			Usage:      lastUsage,
+			ToolCalls:  toolCalls,
+			Suppressed: true,
+			Duration:   dur,
 		}
 	}
 

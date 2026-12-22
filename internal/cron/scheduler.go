@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +21,7 @@ type Scheduler struct {
 
 	mu        sync.Mutex
 	cron      *robfigcron.Cron
-	entryIDs  map[string]robfigcron.EntryID
+	entryIDs  map[string][]robfigcron.EntryID
 	running   sync.Map // jobID -> struct{}
 	proactive *proactiveCache
 	started   bool
@@ -31,7 +32,7 @@ func NewScheduler(st *store.Store, runner JobRunnerFunc) *Scheduler {
 		store:     st,
 		runner:    runner,
 		cron:      robfigcron.New(),
-		entryIDs:  make(map[string]robfigcron.EntryID),
+		entryIDs:  make(map[string][]robfigcron.EntryID),
 		proactive: newProactiveCache(200),
 	}
 }
@@ -70,8 +71,10 @@ func (s *Scheduler) Reload() error {
 }
 
 func (s *Scheduler) reloadLocked() error {
-	for id, eid := range s.entryIDs {
-		s.cron.Remove(eid)
+	for id, eids := range s.entryIDs {
+		for _, eid := range eids {
+			s.cron.Remove(eid)
+		}
 		delete(s.entryIDs, id)
 	}
 	jobs, err := s.store.ListCronJobs()
@@ -83,18 +86,33 @@ func (s *Scheduler) reloadLocked() error {
 			continue
 		}
 		j := job
-		spec := j.Expr
-		if j.Timezone != "" {
-			spec = fmt.Sprintf("CRON_TZ=%s %s", j.Timezone, j.Expr)
-		}
-		eid, err := s.cron.AddFunc(spec, func() {
-			go s.executeJob(context.Background(), j)
-		})
-		if err != nil {
-			log.Printf("[cron] invalid expr for job %s (%s): %v", j.ID, j.Expr, err)
+		exprs := splitExprs(j.Expr)
+		if len(exprs) == 0 {
+			log.Printf("[cron] empty expr for job %s", j.ID)
 			continue
 		}
-		s.entryIDs[j.ID] = eid
+		var registered []robfigcron.EntryID
+		for _, raw := range exprs {
+			spec := raw
+			if j.Timezone != "" {
+				spec = fmt.Sprintf("CRON_TZ=%s %s", j.Timezone, raw)
+			}
+			eid, err := s.cron.AddFunc(spec, func() {
+				go s.executeJob(context.Background(), j)
+			})
+			if err != nil {
+				log.Printf("[cron] invalid expr for job %s (%s): %v", j.ID, raw, err)
+				for _, prev := range registered {
+					s.cron.Remove(prev)
+				}
+				registered = nil
+				break
+			}
+			registered = append(registered, eid)
+		}
+		if len(registered) > 0 {
+			s.entryIDs[j.ID] = registered
+		}
 	}
 	return nil
 }
@@ -124,6 +142,8 @@ func (s *Scheduler) executeJob(ctx context.Context, job types.CronJob) {
 	if err != nil {
 		status = "error: " + err.Error()
 		log.Printf("[cron] job %s failed: %v", job.ID, err)
+	} else if sentMsgID == "" {
+		status = "ok (silent)"
 	}
 	if sentMsgID != "" {
 		s.RememberProactive(sentMsgID, types.ProactiveContext{
@@ -150,11 +170,31 @@ func (s *Scheduler) LookupProactive(msgID string) (types.ProactiveContext, bool)
 	return s.proactive.Get(msgID)
 }
 
-// ValidateExpr validates a standard 5-field cron expression.
+func splitExprs(expr string) []string {
+	parts := strings.Split(expr, ";")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ValidateExpr validates one or more semicolon-separated standard 5-field cron expressions.
 func ValidateExpr(expr string) error {
+	exprs := splitExprs(expr)
+	if len(exprs) == 0 {
+		return fmt.Errorf("empty cron expression")
+	}
 	parser := robfigcron.NewParser(robfigcron.Minute | robfigcron.Hour | robfigcron.Dom | robfigcron.Month | robfigcron.Dow | robfigcron.Descriptor)
-	_, err := parser.Parse(expr)
-	return err
+	for _, e := range exprs {
+		if _, err := parser.Parse(e); err != nil {
+			return fmt.Errorf("%q: %w", e, err)
+		}
+	}
+	return nil
 }
 
 // --- Bounded LRU-like ring cache for proactive messages ---

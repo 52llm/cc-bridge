@@ -39,6 +39,6 @@ cc-bridge turns --config ~/.cc-bridge/config.toml --since 7d --limit 50 --json
 # 子进程反向发送文件/图片到当前聊天
 cc-bridge send --session feishu:oc_xxx --file /tmp/report.csv --text "已导出明细"
 
-# 子进程代建定时巡检任务
-cc-bridge cron add --name "日报巡检" --expr "0 9 * * *" --ws main --prompt "检查昨日异常并汇总"
+# 子进程代建定时巡检任务（支持分号分隔多时段；条件告警任务若仅回复 NO_ALERT 则静默跳过发送）
+cc-bridge cron add --name "日报巡检" --expr "0 10 * * *; 30 14 * * *" --ws main --prompt "检查异常，无异常回复 NO_ALERT"
 ```

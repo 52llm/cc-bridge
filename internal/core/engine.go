@@ -435,6 +435,8 @@ func buildTurnRecord(sessionID, imKey, workspace, agent, senderID, trigger, user
 		} else {
 			status = "error"
 		}
+	} else if res.Suppressed {
+		status = "silent"
 	}
 	rec := types.Turn{
 		SessionID:     sessionID,
@@ -1127,7 +1129,7 @@ func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, str
 		promptParts = append(promptParts, strings.TrimSpace(p))
 	}
 	promptParts = append(promptParts, fmt.Sprintf(
-		"[定时任务: %s]\n当前会话键 `--session %s`（工作区 `%s`）。如需回传文件或图片，可执行 `cc-bridge send --session %s --file <path>` 或 `--image <path>`。\n\n%s",
+		"[定时任务: %s]\n当前会话键 `--session %s`（工作区 `%s`）。如需回传文件或图片，可执行 `cc-bridge send --session %s --file <path>` 或 `--image <path>`。若本任务属于条件告警/巡检且当前无需向用户发送任何消息，请仅回复 `NO_ALERT`（不要附带其他文字），网关将静默跳过发送。\n\n%s",
 		job.Name, job.TargetIMKey, ws.Name, job.TargetIMKey, job.Prompt,
 	))
 
@@ -1192,6 +1194,7 @@ func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, str
 		RenderOptions{
 			Stream:         e.cfg.Bridge.StreamEnabled(),
 			ShowTools:      e.cfg.Bridge.ShowToolsEnabled(),
+			AllowSilent:    true,
 			UpdateInterval: time.Duration(e.cfg.Bridge.CardUpdateIntervalM) * time.Millisecond,
 		},
 	)
