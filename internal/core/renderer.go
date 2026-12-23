@@ -12,14 +12,15 @@ import (
 )
 
 type StreamResult struct {
-	SessionID  string
-	FinalText  string
-	SentMsgID  string
-	Usage      *types.Usage
-	ToolCalls  []types.ToolCall
-	Suppressed bool
-	Err        error
-	Duration   time.Duration
+	SessionID   string
+	FinalText   string
+	SentMsgID   string
+	Usage       *types.Usage
+	ToolCalls   []types.ToolCall
+	Suppressed  bool
+	Err         error
+	DeliveryErr error
+	Duration    time.Duration
 }
 
 type RenderOptions struct {
@@ -91,34 +92,46 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 	)
 	const maxRecordedToolCalls = 100
 
-	sendOrUpdate := func(md, template string, force bool) {
+	sendOrUpdate := func(md, template string, force bool, allowFallbackSend bool) error {
 		if !force && !dirty {
-			return
+			return nil
 		}
 		if !force && !lastFlush.IsZero() && time.Since(lastFlush) < r.updateInterval {
-			return
+			return nil
 		}
 		msg := types.OutboundMsg{
 			Title:    r.title,
 			Markdown: md,
 			Template: template,
 		}
-		uCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		uCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if cardMsgID == "" {
 			id, err := r.platform.Send(uCtx, r.target, msg)
 			if err != nil {
 				log.Printf("[renderer] send initial card failed: %v", err)
-				return
+				return err
 			}
 			cardMsgID = id
 		} else {
 			if err := r.platform.Update(uCtx, cardMsgID, msg); err != nil {
 				log.Printf("[renderer] update card failed msg_id=%s: %v", cardMsgID, err)
+				if !allowFallbackSend {
+					return err
+				}
+				id, sendErr := r.platform.Send(uCtx, r.target, msg)
+				if sendErr != nil {
+					log.Printf("[renderer] fallback send after update failure also failed: %v", sendErr)
+					return sendErr
+				}
+				if id != "" {
+					cardMsgID = id
+				}
 			}
 		}
 		lastFlush = time.Now()
 		dirty = false
+		return nil
 	}
 
 	buildProgressMarkdown := func() string {
@@ -181,7 +194,7 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 				if r.stream {
 					dirty = true
 					if cardMsgID == "" || time.Since(lastFlush) >= r.updateInterval {
-						sendOrUpdate(buildProgressMarkdown(), "wathet", true)
+						_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
 					}
 				}
 			case types.EventTool:
@@ -231,7 +244,7 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 					}
 					dirty = true
 					if cardMsgID == "" || time.Since(lastFlush) >= r.updateInterval {
-						sendOrUpdate(buildProgressMarkdown(), "wathet", true)
+						_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
 					}
 				}
 			case types.EventUsage:
@@ -254,11 +267,11 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		case <-initialC:
 			if cardMsgID == "" {
 				dirty = true
-				sendOrUpdate(buildProgressMarkdown(), "wathet", true)
+				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
 			}
 		case <-tickerC:
 			if dirty {
-				sendOrUpdate(buildProgressMarkdown(), "wathet", false)
+				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", false, false)
 			}
 		case <-ctx.Done():
 			finalErr = ctx.Err()
@@ -273,21 +286,23 @@ FINISH:
 		if body != "" {
 			body += "\n\n---\n"
 		}
+		var deliveryErr error
 		if strings.Contains(finalErr.Error(), "已中断") {
 			body += "⏹ **任务已中断**"
-			sendOrUpdate(body, "grey", true)
+			deliveryErr = sendOrUpdate(body, "grey", true, true)
 		} else {
 			body += fmt.Sprintf("⚠️ **执行异常**：%s", finalErr.Error())
-			sendOrUpdate(body, "red", true)
+			deliveryErr = sendOrUpdate(body, "red", true, true)
 		}
 		return StreamResult{
-			SessionID: sessionID,
-			FinalText: finalText,
-			SentMsgID: cardMsgID,
-			Usage:     lastUsage,
-			ToolCalls: toolCalls,
-			Err:       finalErr,
-			Duration:  dur,
+			SessionID:   sessionID,
+			FinalText:   finalText,
+			SentMsgID:   cardMsgID,
+			Usage:       lastUsage,
+			ToolCalls:   toolCalls,
+			Err:         finalErr,
+			DeliveryErr: deliveryErr,
+			Duration:    dur,
 		}
 	}
 
@@ -317,14 +332,15 @@ FINISH:
 			lastUsage.OutputTokens/1000,
 		)
 	}
-	sendOrUpdate(finalText+footer, "blue", true)
+	deliveryErr := sendOrUpdate(finalText+footer, "blue", true, true)
 
 	return StreamResult{
-		SessionID: sessionID,
-		FinalText: finalText,
-		SentMsgID: cardMsgID,
-		Usage:     lastUsage,
-		ToolCalls: toolCalls,
-		Duration:  dur,
+		SessionID:   sessionID,
+		FinalText:   finalText,
+		SentMsgID:   cardMsgID,
+		Usage:       lastUsage,
+		ToolCalls:   toolCalls,
+		DeliveryErr: deliveryErr,
+		Duration:    dur,
 	}
 }

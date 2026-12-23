@@ -32,6 +32,10 @@ type FeishuPlatform struct {
 	seenMu  sync.Mutex
 	seenMap map[string]struct{}
 	seenQ   []string
+
+	// Optional test hooks overriding Feishu SDK transport calls.
+	sendPayloadFn func(ctx context.Context, target types.Target, msgType, content string) (string, error)
+	patchCardFn   func(ctx context.Context, msgID, content string) error
 }
 
 func NewFeishuPlatform(cfg config.FeishuConfig) (*FeishuPlatform, error) {
@@ -209,29 +213,111 @@ func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard
 }
 
 func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg types.OutboundMsg) (string, error) {
-	card := msg.RawCard
-	if card == nil {
-		card = BuildMarkdownCard(msg.Title, msg.Markdown, msg.Template)
+	if msg.RawCard != nil {
+		cardJSON, err := json.Marshal(msg.RawCard)
+		if err != nil {
+			return "", err
+		}
+		return f.sendPayload(ctx, target, larkim.MsgTypeInteractive, string(cardJSON))
 	}
-	cardJSON, err := json.Marshal(card)
+
+	chunks := splitFeishuMarkdown(msg.Markdown, feishuMaxTablesPerCard, feishuMaxCardMarkdownBytes)
+	var firstID string
+	for i, chunk := range chunks {
+		partTitle := formatPartTitle(msg.Title, i, len(chunks))
+		id, err := f.sendMarkdownCardWithFallback(ctx, target, partTitle, chunk, msg.Template)
+		if err != nil {
+			return firstID, err
+		}
+		if firstID == "" {
+			firstID = id
+		}
+	}
+	return firstID, nil
+}
+
+func (f *FeishuPlatform) sendMarkdownCardWithFallback(ctx context.Context, target types.Target, title, markdown, template string) (string, error) {
+	cardJSON, err := json.Marshal(BuildMarkdownCard(title, markdown, template))
 	if err != nil {
 		return "", err
 	}
+	id, sendErr := f.sendPayload(ctx, target, larkim.MsgTypeInteractive, string(cardJSON))
+	if sendErr == nil {
+		return id, nil
+	}
+	if ctx.Err() != nil {
+		return "", sendErr
+	}
 
+	log.Printf("[feishu] card send failed (%v); attempting fallback delivery", sendErr)
+
+	// Fallback 1: wrap markdown tables as code blocks to bypass Feishu card table limits.
+	if countMarkdownTables(markdown) > 0 {
+		degraded := degradeMarkdownTablesToCodeBlocks(markdown)
+		degradedJSON, mErr := json.Marshal(BuildMarkdownCard(title, degraded, template))
+		if mErr == nil {
+			if id2, err2 := f.sendPayload(ctx, target, larkim.MsgTypeInteractive, string(degradedJSON)); err2 == nil {
+				log.Printf("[feishu] card send succeeded after degrading tables to code blocks")
+				return id2, nil
+			} else {
+				log.Printf("[feishu] degraded card send also failed (%v); falling back to plain text", err2)
+			}
+		}
+	}
+
+	// Fallback 2: split and deliver as plain text messages so replies are never silently dropped.
+	textID, textErr := f.sendPlainTextFallback(ctx, target, title, markdown)
+	if textErr != nil {
+		return "", fmt.Errorf("%w (plain text fallback failed: %v)", sendErr, textErr)
+	}
+	log.Printf("[feishu] delivered response via plain text fallback")
+	return textID, nil
+}
+
+func (f *FeishuPlatform) sendPlainTextFallback(ctx context.Context, target types.Target, title, body string) (string, error) {
+	full := strings.TrimSpace(body)
+	if full == "" {
+		full = "…"
+	}
+	if strings.TrimSpace(title) != "" {
+		full = fmt.Sprintf("【%s】\n%s", strings.TrimSpace(title), full)
+	}
+	parts := splitTextByBytes(full, feishuMaxTextChunkBytes)
+	var firstID string
+	for _, part := range parts {
+		payload, err := json.Marshal(map[string]string{"text": part})
+		if err != nil {
+			return firstID, err
+		}
+		id, err := f.sendPayload(ctx, target, larkim.MsgTypeText, string(payload))
+		if err != nil {
+			return firstID, err
+		}
+		if firstID == "" {
+			firstID = id
+		}
+	}
+	return firstID, nil
+}
+
+func (f *FeishuPlatform) sendPayload(ctx context.Context, target types.Target, msgType, content string) (string, error) {
+	if f.sendPayloadFn != nil {
+		return f.sendPayloadFn(ctx, target, msgType, content)
+	}
 	if target.ReplyToID != "" {
 		req := larkim.NewReplyMessageReqBuilder().
 			MessageId(target.ReplyToID).
 			Body(larkim.NewReplyMessageReqBodyBuilder().
-				MsgType(larkim.MsgTypeInteractive).
-				Content(string(cardJSON)).
+				MsgType(msgType).
+				Content(content).
 				Build()).
 			Build()
 		resp, err := f.client.Im.Message.Reply(ctx, req)
 		if err != nil {
-			return "", fmt.Errorf("feishu reply card: %w", err)
+			return "", fmt.Errorf("feishu reply %s: %w", msgType, err)
 		}
 		if !resp.Success() {
-			return "", fmt.Errorf("feishu reply card failed code=%d msg=%s", resp.Code, resp.Msg)
+			return "", fmt.Errorf("feishu reply %s failed code=%d msg=%s", msgType, resp.Code, resp.Msg)
 		}
 		if resp.Data != nil {
 			return strPtr(resp.Data.MessageId), nil
@@ -248,16 +334,16 @@ func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg type
 		ReceiveIdType(receiveType).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
 			ReceiveId(receiveID).
-			MsgType(larkim.MsgTypeInteractive).
-			Content(string(cardJSON)).
+			MsgType(msgType).
+			Content(content).
 			Build()).
 		Build()
 	resp, err := f.client.Im.Message.Create(ctx, req)
 	if err != nil {
-		return "", fmt.Errorf("feishu create card: %w", err)
+		return "", fmt.Errorf("feishu create %s: %w", msgType, err)
 	}
 	if !resp.Success() {
-		return "", fmt.Errorf("feishu create card failed code=%d msg=%s", resp.Code, resp.Msg)
+		return "", fmt.Errorf("feishu create %s failed code=%d msg=%s", msgType, resp.Code, resp.Msg)
 	}
 	if resp.Data != nil {
 		return strPtr(resp.Data.MessageId), nil
@@ -277,10 +363,30 @@ func (f *FeishuPlatform) Update(ctx context.Context, msgID string, msg types.Out
 	if err != nil {
 		return err
 	}
+	patchErr := f.patchCardPayload(ctx, msgID, string(cardJSON))
+	if patchErr == nil || msg.RawCard != nil || ctx.Err() != nil {
+		return patchErr
+	}
+	if countMarkdownTables(msg.Markdown) > 0 {
+		degraded := degradeMarkdownTablesToCodeBlocks(msg.Markdown)
+		if degradedJSON, mErr := json.Marshal(BuildMarkdownCard(msg.Title, degraded, msg.Template)); mErr == nil {
+			if err2 := f.patchCardPayload(ctx, msgID, string(degradedJSON)); err2 == nil {
+				log.Printf("[feishu] card update succeeded after degrading tables msg_id=%s", msgID)
+				return nil
+			}
+		}
+	}
+	return patchErr
+}
+
+func (f *FeishuPlatform) patchCardPayload(ctx context.Context, msgID, content string) error {
+	if f.patchCardFn != nil {
+		return f.patchCardFn(ctx, msgID, content)
+	}
 	req := larkim.NewPatchMessageReqBuilder().
 		MessageId(msgID).
 		Body(larkim.NewPatchMessageReqBodyBuilder().
-			Content(string(cardJSON)).
+			Content(content).
 			Build()).
 		Build()
 	resp, err := f.client.Im.Message.Patch(ctx, req)
@@ -467,11 +573,10 @@ func BuildMarkdownCard(title, markdown, template string) map[string]any {
 	if template == "" {
 		template = "blue"
 	}
-	// Keep within Feishu interactive card payload safety limit (~28KB).
-	const maxRunes = 12000
-	runes := []rune(markdown)
-	if len(runes) > maxRunes {
-		markdown = string(runes[:maxRunes]) + "\n\n> ⚠️ 内容较长已截断显示，如需完整明细可让助手导出文件发送。"
+	// Keep within Feishu interactive card payload safety limit (~30KB JSON).
+	const maxBodyBytes = 20000
+	if len(markdown) > maxBodyBytes {
+		markdown = truncateUTF8Bytes(markdown, maxBodyBytes) + "\n\n> ⚠️ 内容较长已截断显示，如需完整明细可让助手导出文件发送。"
 	}
 	if strings.TrimSpace(markdown) == "" {
 		markdown = "…"

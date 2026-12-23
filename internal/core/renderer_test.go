@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,8 +12,10 @@ import (
 )
 
 type fakePlatform struct {
-	sent    []types.OutboundMsg
-	updated []types.OutboundMsg
+	sent      []types.OutboundMsg
+	updated   []types.OutboundMsg
+	sendErr   error
+	updateErr error
 }
 
 func (f *fakePlatform) Name() string { return "fake" }
@@ -20,10 +23,16 @@ func (f *fakePlatform) Start(_ context.Context, _ im.MessageHandler, _ im.CardAc
 	return nil
 }
 func (f *fakePlatform) Send(_ context.Context, _ types.Target, msg types.OutboundMsg) (string, error) {
+	if f.sendErr != nil {
+		return "", f.sendErr
+	}
 	f.sent = append(f.sent, msg)
 	return "om_1", nil
 }
 func (f *fakePlatform) Update(_ context.Context, _ string, msg types.OutboundMsg) error {
+	if f.updateErr != nil {
+		return f.updateErr
+	}
 	f.updated = append(f.updated, msg)
 	return nil
 }
@@ -124,5 +133,50 @@ func TestAllowSilentStillSendsRealAlert(t *testing.T) {
 	}
 	if !strings.Contains(fp.sent[0].Markdown, "🔴 红色告警") {
 		t.Fatalf("unexpected markdown: %q", fp.sent[0].Markdown)
+	}
+}
+
+func TestRendererFallbackSendWhenFinalUpdateFails(t *testing.T) {
+	fp := &fakePlatform{updateErr: errors.New("patch rejected")}
+	r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "Bot", "codex", RenderOptions{
+		Stream:         true,
+		UpdateInterval: 5 * time.Millisecond,
+	})
+	events := make(chan types.Event, 4)
+	events <- types.Event{Kind: types.EventDelta, Text: "partial"}
+	events <- types.Event{Kind: types.EventDone, SessionID: "th_u", Text: "final answer"}
+	close(events)
+
+	res := r.Consume(context.Background(), events)
+	if res.Err != nil || res.DeliveryErr != nil {
+		t.Fatalf("expected fallback Send to recover delivery, got err=%v deliveryErr=%v", res.Err, res.DeliveryErr)
+	}
+	if len(fp.sent) < 2 {
+		t.Fatalf("expected initial Send plus fallback Send after failed final Update, got %d", len(fp.sent))
+	}
+	if !strings.Contains(fp.sent[len(fp.sent)-1].Markdown, "final answer") {
+		t.Fatalf("expected fallback Send to contain final answer, got %q", fp.sent[len(fp.sent)-1].Markdown)
+	}
+}
+
+func TestRendererRecordsDeliveryErrOnSendFailure(t *testing.T) {
+	fp := &fakePlatform{sendErr: errors.New("im unavailable")}
+	r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "Bot", "codex", RenderOptions{
+		Stream: false,
+	})
+	events := make(chan types.Event, 2)
+	events <- types.Event{Kind: types.EventDone, SessionID: "th_d", Text: "completed report"}
+	close(events)
+
+	res := r.Consume(context.Background(), events)
+	if res.Err != nil {
+		t.Fatalf("execution Err should remain nil, got %v", res.Err)
+	}
+	if res.DeliveryErr == nil {
+		t.Fatalf("expected DeliveryErr to be populated on Send failure")
+	}
+	rec := buildTurnRecord("s1", "feishu:oc_1", "ws", "codex", "u1", "im", "q", res)
+	if rec.Status != "error" || !strings.Contains(rec.ErrorText, "deliver response") {
+		t.Fatalf("expected turn record status=error with delivery error, got status=%q err=%q", rec.Status, rec.ErrorText)
 	}
 }

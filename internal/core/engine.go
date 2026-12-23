@@ -423,6 +423,9 @@ func (e *Engine) executeUserTurn(
 		log.Printf("[engine] turn failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.Err)
 		return
 	}
+	if res.DeliveryErr != nil {
+		log.Printf("[engine] turn delivery failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.DeliveryErr)
+	}
 }
 
 func buildTurnRecord(sessionID, imKey, workspace, agent, senderID, trigger, userText string, res StreamResult) types.Turn {
@@ -435,6 +438,9 @@ func buildTurnRecord(sessionID, imKey, workspace, agent, senderID, trigger, user
 		} else {
 			status = "error"
 		}
+	} else if res.DeliveryErr != nil {
+		status = "error"
+		errText = "deliver response: " + res.DeliveryErr.Error()
 	} else if res.Suppressed {
 		status = "silent"
 	}
@@ -1200,7 +1206,11 @@ func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, str
 	)
 	res := renderer.Consume(runCtx, handle.Events)
 	_ = e.store.AppendTurnRecord(buildTurnRecord("cron:"+job.ID, job.TargetIMKey, ws.Name, agentName, senderID, "cron", job.Prompt, res))
-	return res.FinalText, res.SentMsgID, res.Err
+	retErr := res.Err
+	if retErr == nil {
+		retErr = res.DeliveryErr
+	}
+	return res.FinalText, res.SentMsgID, retErr
 }
 
 // --- Interactive Card Callbacks ---
