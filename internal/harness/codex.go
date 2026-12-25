@@ -83,12 +83,18 @@ func (r *CodexRunner) invalidateClient(target *codexClient) {
 	target.close()
 }
 
+// envSignature hashes session- and identity-relevant environment variables so
+// per-message transient values (like CC_BRIDGE_MSG_ID) do not force an unnecessary
+// thread/unsubscribe + disk rollout reload on every consecutive turn by the same sender.
 func envSignature(env map[string]string) string {
 	if len(env) == 0 {
 		return ""
 	}
 	keys := make([]string, 0, len(env))
 	for k := range env {
+		if k == "CC_BRIDGE_MSG_ID" {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)

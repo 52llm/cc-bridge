@@ -55,3 +55,27 @@ func TestCodexAppServerHandshakeAndPerThreadEnv(t *testing.T) {
 		t.Fatalf("expected non-empty thread id")
 	}
 }
+
+func TestEnvSignatureIgnoresTransientMsgID(t *testing.T) {
+	sig1 := envSignature(map[string]string{
+		"CC_BRIDGE_SENDER_ID": "ou_1",
+		"CC_BRIDGE_TOKEN":     "tok_a",
+		"CC_BRIDGE_MSG_ID":    "om_1",
+	})
+	sig2 := envSignature(map[string]string{
+		"CC_BRIDGE_SENDER_ID": "ou_1",
+		"CC_BRIDGE_TOKEN":     "tok_a",
+		"CC_BRIDGE_MSG_ID":    "om_2",
+	})
+	if sig1 != sig2 {
+		t.Fatalf("expected envSignature to ignore transient CC_BRIDGE_MSG_ID: %q != %q", sig1, sig2)
+	}
+	sig3 := envSignature(map[string]string{
+		"CC_BRIDGE_SENDER_ID": "ou_2",
+		"CC_BRIDGE_TOKEN":     "tok_b",
+		"CC_BRIDGE_MSG_ID":    "om_2",
+	})
+	if sig1 == sig3 {
+		t.Fatalf("expected envSignature to differ when sender/token changes")
+	}
+}

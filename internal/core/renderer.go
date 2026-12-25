@@ -321,15 +321,21 @@ FINISH:
 	if finalText == "" {
 		finalText = "（已完成，无文本输出）"
 	}
+	const longContextWarningTokens int64 = 120000
 	footer := fmt.Sprintf("\n\n---\n*`%s` · %.1fs*", r.agentLabel, dur.Seconds())
 	if lastUsage != nil && lastUsage.InputTokens > 0 {
+		hint := ""
+		if lastUsage.InputTokens >= longContextWarningTokens {
+			hint = " · 💡 上下文较长，可发 `/new` 开新会话提速"
+		}
 		footer = fmt.Sprintf(
-			"\n\n---\n*`%s` · %.1fs · in %dk (cached %dk) / out %dk*",
+			"\n\n---\n*`%s` · %.1fs · in %dk (cached %dk) / out %dk%s*",
 			r.agentLabel,
 			dur.Seconds(),
 			lastUsage.InputTokens/1000,
 			lastUsage.CachedTokens/1000,
 			lastUsage.OutputTokens/1000,
+			hint,
 		)
 	}
 	deliveryErr := sendOrUpdate(finalText+footer, "blue", true, true)

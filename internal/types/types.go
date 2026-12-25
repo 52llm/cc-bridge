@@ -101,6 +101,7 @@ type CardAction struct {
 type CardActionResp struct {
 	ToastType    string         `json:"toast_type,omitempty"` // info/success/warning/error
 	ToastContent string         `json:"toast_content,omitempty"`
+	ActionType   string         `json:"action_type,omitempty"` // optional audit label override
 	Card         map[string]any `json:"card,omitempty"`
 }
 

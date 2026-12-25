@@ -232,8 +232,8 @@ func (e *Engine) getSessionLock(key string) *sync.Mutex {
 	return m
 }
 
-func buildIMKey(msg types.InboundMsg) string {
-	if msg.ChatType != "p2p" && msg.ThreadID != "" {
+func buildIMKey(msg types.InboundMsg, threadIsolation bool) string {
+	if threadIsolation && msg.ChatType != "p2p" && msg.ThreadID != "" {
 		return fmt.Sprintf("%s:%s:%s", msg.Platform, msg.ChatID, msg.ThreadID)
 	}
 	return fmt.Sprintf("%s:%s", msg.Platform, msg.ChatID)
@@ -279,7 +279,7 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 	e.wg.Add(1)
 	defer e.wg.Done()
 
-	imKey := buildIMKey(msg)
+	imKey := buildIMKey(msg, e.cfg.IM.Feishu.ThreadIsolation)
 	target := types.Target{
 		Platform:  msg.Platform,
 		ChatID:    msg.ChatID,
@@ -333,13 +333,20 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 	}
 
 	sessLock := e.getSessionLock(lockKey)
-	sessLock.Lock()
+	queuedNoticeSent := false
+	if !sessLock.TryLock() {
+		e.replySimple(target, e.cfg.Bridge.BotTitle, "⏳ 本会话上一条任务仍在执行，已自动排队，完成后立即处理…", "wathet")
+		queuedNoticeSent = true
+		sessLock.Lock()
+	}
 	defer sessLock.Unlock()
 
 	select {
 	case e.sem <- struct{}{}:
 	default:
-		e.replySimple(target, e.cfg.Bridge.BotTitle, "⏳ 当前有其他任务正在执行，已自动排队，完成后立即处理…", "wathet")
+		if !queuedNoticeSent {
+			e.replySimple(target, e.cfg.Bridge.BotTitle, "⏳ 当前有其他任务正在执行，已自动排队，完成后立即处理…", "wathet")
+		}
 		e.sem <- struct{}{}
 	}
 	defer func() { <-e.sem }()
@@ -1221,6 +1228,9 @@ func cardActionType(val map[string]any) string {
 			return strings.TrimSpace(s)
 		}
 	}
+	if d, ok := val["decision"].(string); ok && strings.TrimSpace(d) != "" {
+		return "approval:" + strings.TrimSpace(d)
+	}
 	return "card_action"
 }
 
@@ -1313,6 +1323,9 @@ func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*t
 		errMsg := fmt.Sprintf("invalid json: %v", err)
 		log.Printf("[engine] invalid card hook json: %v raw=%s", err, stdout.String())
 		return record(&types.CardActionResp{ToastType: "error", ToastContent: "回调返回格式异常"}, errMsg)
+	}
+	if strings.TrimSpace(hookResp.ActionType) != "" {
+		actionType = strings.TrimSpace(hookResp.ActionType)
 	}
 	return record(&hookResp, "")
 }

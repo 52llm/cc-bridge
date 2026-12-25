@@ -61,6 +61,7 @@ type FeishuConfig struct {
 	AllowedUsers          []string `toml:"allowed_users"`
 	AdminUsers            []string `toml:"admin_users"`
 	RequireMentionInGroup bool     `toml:"require_mention_in_group"`
+	ThreadIsolation       bool     `toml:"thread_isolation"`
 	AckEmoji              string   `toml:"ack_emoji"`
 }
 

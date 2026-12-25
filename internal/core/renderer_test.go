@@ -180,3 +180,27 @@ func TestRendererRecordsDeliveryErrOnSendFailure(t *testing.T) {
 		t.Fatalf("expected turn record status=error with delivery error, got status=%q err=%q", rec.Status, rec.ErrorText)
 	}
 }
+
+func TestRendererLongContextHintAndIMKeyAndCardActionType(t *testing.T) {
+	fp := &fakePlatform{}
+	r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "Bot", "codex", RenderOptions{Stream: false})
+	events := make(chan types.Event, 3)
+	events <- types.Event{Kind: types.EventUsage, Usage: &types.Usage{InputTokens: 135000, CachedTokens: 120000, OutputTokens: 500}}
+	events <- types.Event{Kind: types.EventDone, SessionID: "th_long", Text: "ok"}
+	close(events)
+	_ = r.Consume(context.Background(), events)
+	if len(fp.sent) != 1 || !strings.Contains(fp.sent[0].Markdown, "/new") {
+		t.Fatalf("expected /new hint for long context, got %+v", fp.sent)
+	}
+
+	grpQuoted := types.InboundMsg{Platform: "feishu", ChatID: "oc_grp", ChatType: "group", ThreadID: "om_root"}
+	if got := buildIMKey(grpQuoted, false); got != "feishu:oc_grp" {
+		t.Fatalf("expected shared group session when thread_isolation=false, got %q", got)
+	}
+	if got := buildIMKey(grpQuoted, true); got != "feishu:oc_grp:om_root" {
+		t.Fatalf("expected thread-isolated key when thread_isolation=true, got %q", got)
+	}
+	if got := cardActionType(map[string]any{"approval_id": "apr_1", "decision": "approved"}); got != "approval:approved" {
+		t.Fatalf("expected approval:approved, got %q", got)
+	}
+}

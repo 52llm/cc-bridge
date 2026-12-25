@@ -162,7 +162,26 @@ func TestCronScopeIsolationForNonAdminUsers(t *testing.T) {
 		t.Fatalf("admin should see all 3 jobs, got %d", len(adminList.Jobs))
 	}
 
-	// 7. Slash command scope helper check.
+	// 7. Empty token must be rejected on state-changing and cron/send endpoints (no UID escalation).
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		fn     func(http.ResponseWriter, *http.Request)
+	}{
+		{http.MethodGet, "/v1/cron/list", "", ipc.handleCronList},
+		{http.MethodPost, "/v1/cron/delete", `{"id":"` + adminJob.ID + `"}`, ipc.handleCronDelete},
+		{http.MethodPost, "/v1/send", `{"session_key":"feishu:oc_admin","text":"hi"}`, ipc.handleSend},
+	} {
+		req = httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		rec = httptest.NewRecorder()
+		tc.fn(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for empty token on %s, got %d: %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 8. Slash command scope helper check.
 	if !eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", addResp.Job) {
 		t.Fatalf("user should manage own chat job")
 	}

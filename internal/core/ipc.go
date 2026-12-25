@@ -48,9 +48,13 @@ type IPCCronAddReq struct {
 }
 
 func NewIPCServer(sockPath string, engine *Engine) (*IPCServer, error) {
-	adminTok, err := randomHex(24)
-	if err != nil {
-		return nil, err
+	adminTok := strings.TrimSpace(os.Getenv("CC_BRIDGE_ADMIN_TOKEN"))
+	if adminTok == "" {
+		var err error
+		adminTok, err = randomHex(24)
+		if err != nil {
+			return nil, err
+		}
 	}
 	scopedTok, err := randomHex(24)
 	if err != nil {
@@ -123,11 +127,12 @@ func (s *IPCServer) Stop(ctx context.Context) error {
 }
 
 // authenticate validates X-CC-Bridge-Token.
-// Returns (isAdmin, ok). Empty token is permitted for local CLI running under the daemon UID (0600 socket).
+// Returns (isAdmin, ok). Empty tokens are rejected for all state-changing endpoints so a
+// sandboxed non-admin session running under the same UID cannot unset CC_BRIDGE_TOKEN to escalate.
 func (s *IPCServer) authenticate(r *http.Request) (bool, bool) {
 	got := strings.TrimSpace(r.Header.Get("X-CC-Bridge-Token"))
 	if got == "" {
-		return true, true
+		return false, false
 	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(s.adminToken)) == 1 {
 		return true, true
@@ -138,12 +143,23 @@ func (s *IPCServer) authenticate(r *http.Request) (bool, bool) {
 	return false, false
 }
 
+// authenticateStatus permits empty tokens for read-only local health probes (/v1/status),
+// while still rejecting invalid non-empty tokens.
+func (s *IPCServer) authenticateStatus(r *http.Request) bool {
+	got := strings.TrimSpace(r.Header.Get("X-CC-Bridge-Token"))
+	if got == "" {
+		return true
+	}
+	_, ok := s.authenticate(r)
+	return ok
+}
+
 func (s *IPCServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := s.authenticate(r); !ok {
+	if !s.authenticateStatus(r) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
