@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +30,9 @@ type FeishuPlatform struct {
 	cfg    config.FeishuConfig
 	client *lark.Client
 
+	botMu     sync.RWMutex
+	botOpenID string
+
 	seenMu  sync.Mutex
 	seenMap map[string]struct{}
 	seenQ   []string
@@ -36,6 +40,94 @@ type FeishuPlatform struct {
 	// Optional test hooks overriding Feishu SDK transport calls.
 	sendPayloadFn func(ctx context.Context, target types.Target, msgType, content string) (string, error)
 	patchCardFn   func(ctx context.Context, msgID, content string) error
+}
+
+func (f *FeishuPlatform) ensureBotOpenID(ctx context.Context) string {
+	f.botMu.RLock()
+	id := f.botOpenID
+	f.botMu.RUnlock()
+	if id != "" {
+		return id
+	}
+
+	f.botMu.Lock()
+	defer f.botMu.Unlock()
+	if f.botOpenID != "" {
+		return f.botOpenID
+	}
+	if f.client == nil {
+		return ""
+	}
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := f.client.Do(qctx, &larkcore.ApiReq{
+		HttpMethod:                http.MethodGet,
+		ApiPath:                   "/open-apis/bot/v3/info",
+		SupportedAccessTokenTypes: []larkcore.AccessTokenType{larkcore.AccessTokenTypeTenant},
+	})
+	if err != nil {
+		log.Printf("[feishu] fetch bot info failed: %v", err)
+		return ""
+	}
+	var parsed struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Bot  struct {
+			OpenID  string `json:"open_id"`
+			AppName string `json:"app_name"`
+		} `json:"bot"`
+	}
+	if err := json.Unmarshal(resp.RawBody, &parsed); err != nil {
+		log.Printf("[feishu] decode bot info failed: %v", err)
+		return ""
+	}
+	if parsed.Code != 0 || strings.TrimSpace(parsed.Bot.OpenID) == "" {
+		log.Printf("[feishu] bot info returned code=%d msg=%s open_id=%q", parsed.Code, parsed.Msg, parsed.Bot.OpenID)
+		return ""
+	}
+	f.botOpenID = strings.TrimSpace(parsed.Bot.OpenID)
+	log.Printf("[feishu] resolved bot identity open_id=%s app=%q", f.botOpenID, parsed.Bot.AppName)
+	return f.botOpenID
+}
+
+// isBotMentioned returns true only when mentions explicitly include this bot's own open_id.
+// Mentions of other users or @all (nil Id / @_all) return false.
+func isBotMentioned(mentions []*larkim.MentionEvent, botOpenID string) bool {
+	if botOpenID == "" || len(mentions) == 0 {
+		return false
+	}
+	for _, m := range mentions {
+		if m == nil || m.Id == nil {
+			continue
+		}
+		if strings.TrimSpace(strPtr(m.Id.OpenId)) == botOpenID {
+			return true
+		}
+	}
+	return false
+}
+
+// stripBotMentions removes this bot's @ placeholder while turning mentions of other
+// teammates into readable "@Name" so group prompts keep full context.
+func stripBotMentions(text string, mentions []*larkim.MentionEvent, botOpenID string) string {
+	out := text
+	for _, m := range mentions {
+		if m == nil {
+			continue
+		}
+		key := strPtr(m.Key)
+		if key == "" {
+			continue
+		}
+		isSelf := botOpenID != "" && m.Id != nil && strings.TrimSpace(strPtr(m.Id.OpenId)) == botOpenID
+		if isSelf {
+			out = strings.ReplaceAll(out, key, "")
+		} else if name := strings.TrimSpace(strPtr(m.Name)); name != "" {
+			out = strings.ReplaceAll(out, key, "@"+name)
+		}
+	}
+	out = mentionRe.ReplaceAllString(out, "")
+	return strings.TrimSpace(out)
 }
 
 func NewFeishuPlatform(cfg config.FeishuConfig) (*FeishuPlatform, error) {
@@ -91,7 +183,12 @@ func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard
 			if chatType == "" {
 				chatType = "p2p"
 			}
-			mentioned := len(msg.Mentions) > 0
+			var botOpenID string
+			mentioned := false
+			if len(msg.Mentions) > 0 {
+				botOpenID = f.ensureBotOpenID(ctx)
+				mentioned = isBotMentioned(msg.Mentions, botOpenID)
+			}
 			if chatType != "p2p" && f.cfg.RequireMentionInGroup && !mentioned {
 				return nil
 			}
@@ -101,7 +198,7 @@ func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard
 				senderID = strPtr(sender.SenderId.OpenId)
 			}
 			text, atts := parseFeishuContent(strPtr(msg.MessageType), strPtr(msg.Content))
-			cleanText := strings.TrimSpace(mentionRe.ReplaceAllString(text, ""))
+			cleanText := stripBotMentions(text, msg.Mentions, botOpenID)
 			if cleanText == "" && len(atts) == 0 {
 				return nil
 			}
@@ -175,6 +272,7 @@ func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard
 			larkws.WithOnReady(func() {
 				backoff = 2 * time.Second
 				log.Printf("[feishu] WS connection ready")
+				go f.ensureBotOpenID(ctx)
 			}),
 			larkws.WithOnReconnecting(func() {
 				log.Printf("[feishu] WS connection dropped, SDK auto-reconnecting...")

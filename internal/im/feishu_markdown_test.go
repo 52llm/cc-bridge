@@ -233,3 +233,46 @@ func TestFeishuUpdateDegradesTablesOnFailure(t *testing.T) {
 		t.Fatalf("expected 2 patch attempts with degraded table, got %d", len(attempts))
 	}
 }
+
+func TestFeishuBotMentionMatchingAndStrip(t *testing.T) {
+	strp := func(s string) *string { return &s }
+	botID := "ou_bot_self"
+
+	mBot := &larkim.MentionEvent{
+		Key:  strp("@_user_1"),
+		Name: strp("Assistant"),
+		Id:   &larkim.UserId{OpenId: strp(botID)},
+	}
+	mOther := &larkim.MentionEvent{
+		Key:  strp("@_user_2"),
+		Name: strp("Alice"),
+		Id:   &larkim.UserId{OpenId: strp("ou_colleague")},
+	}
+	mAll := &larkim.MentionEvent{
+		Key:  strp("@_all"),
+		Name: strp("所有人"),
+		Id:   nil,
+	}
+
+	// Only another user mentioned -> must NOT trigger bot.
+	if isBotMentioned([]*larkim.MentionEvent{mOther}, botID) {
+		t.Fatalf("mentioning another user must not trigger bot")
+	}
+	// @all -> must NOT trigger bot.
+	if isBotMentioned([]*larkim.MentionEvent{mAll}, botID) {
+		t.Fatalf("@all must not trigger bot")
+	}
+	// Empty botOpenID -> fail closed.
+	if isBotMentioned([]*larkim.MentionEvent{mBot}, "") {
+		t.Fatalf("empty botOpenID must not match")
+	}
+	// Bot explicitly mentioned -> triggers, strips bot placeholder, preserves @Alice.
+	both := []*larkim.MentionEvent{mBot, mOther}
+	if !isBotMentioned(both, botID) {
+		t.Fatalf("expected bot mention to match")
+	}
+	got := stripBotMentions("@_user_1 请帮我看下 @_user_2 的任务", both, botID)
+	if got != "请帮我看下 @Alice 的任务" {
+		t.Fatalf("unexpected stripped text: %q", got)
+	}
+}
