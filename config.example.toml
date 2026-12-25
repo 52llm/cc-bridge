@@ -24,6 +24,8 @@ allowed_users = ["${FEISHU_ALLOWED_USER}"]
 # Optional: restrict bridge-admin slash commands (/agent /model /effort /mode /ws) and global /cron.
 # Empty = every allowed user is a bridge admin (personal mode).
 # admin_users = ["${FEISHU_ADMIN_USER}"]
+# Default true: in group chats, only respond when the bot itself is @mentioned
+# (ignores plain messages, @other-user, and @all). Set false to respond to all group messages.
 require_mention_in_group = true
 ack_emoji = "OnIt"
 

@@ -78,6 +78,9 @@ mode = "ws"
 	if !cfg.Codex.NetworkAccessEnabled() {
 		t.Fatalf("expected Codex.NetworkAccessEnabled() default true")
 	}
+	if !cfg.IM.Feishu.RequireMentionInGroupEnabled() {
+		t.Fatalf("expected IM.Feishu.RequireMentionInGroupEnabled() default true")
+	}
 
 	// Empty allowed_users allows everyone; admin_users controls bridge-admin operations.
 	if !cfg.IsUserAllowed("ou_admin_123") || !cfg.IsBridgeAdmin("ou_admin_123") {
@@ -98,5 +101,47 @@ mode = "ws"
 	}
 	if cfg.IsUserAllowed("ou_stranger") || cfg.IsBridgeAdmin("ou_stranger") {
 		t.Fatalf("stranger should be rejected when allowed_users is set")
+	}
+}
+
+func TestRequireMentionInGroupConfigValues(t *testing.T) {
+	wsDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	cases := []struct {
+		name  string
+		extra string
+		want  bool
+	}{
+		{name: "omitted defaults true", extra: "", want: true},
+		{name: "explicit true", extra: "require_mention_in_group = true\n", want: true},
+		{name: "explicit false", extra: "require_mention_in_group = false\n", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgTOML := `
+[bridge]
+data_dir = "` + dataDir + `"
+
+[im.feishu]
+app_id = "cli_test"
+app_secret = "sec_test"
+` + tc.extra + `
+[workspaces.main]
+path = "` + wsDir + `"
+`
+			cfgPath := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg, err := Load(cfgPath)
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			if got := cfg.IM.Feishu.RequireMentionInGroupEnabled(); got != tc.want {
+				t.Fatalf("RequireMentionInGroupEnabled() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

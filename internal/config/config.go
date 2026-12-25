@@ -60,9 +60,16 @@ type FeishuConfig struct {
 	AppSecret             string   `toml:"app_secret"`
 	AllowedUsers          []string `toml:"allowed_users"`
 	AdminUsers            []string `toml:"admin_users"`
-	RequireMentionInGroup bool     `toml:"require_mention_in_group"`
+	RequireMentionInGroup *bool    `toml:"require_mention_in_group"`
 	ThreadIsolation       bool     `toml:"thread_isolation"`
 	AckEmoji              string   `toml:"ack_emoji"`
+}
+
+func (f FeishuConfig) RequireMentionInGroupEnabled() bool {
+	if f.RequireMentionInGroup == nil {
+		return true
+	}
+	return *f.RequireMentionInGroup
 }
 
 type CodexConfig struct {

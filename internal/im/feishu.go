@@ -90,6 +90,12 @@ func (f *FeishuPlatform) ensureBotOpenID(ctx context.Context) string {
 	return f.botOpenID
 }
 
+// shouldIgnoreByMention returns true when a group message lacks an explicit @bot mention
+// while require_mention_in_group is enabled (the default).
+func (f *FeishuPlatform) shouldIgnoreByMention(chatType string, mentioned bool) bool {
+	return chatType != "p2p" && f.cfg.RequireMentionInGroupEnabled() && !mentioned
+}
+
 // isBotMentioned returns true only when mentions explicitly include this bot's own open_id.
 // Mentions of other users or @all (nil Id / @_all) return false.
 func isBotMentioned(mentions []*larkim.MentionEvent, botOpenID string) bool {
@@ -189,7 +195,7 @@ func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard
 				botOpenID = f.ensureBotOpenID(ctx)
 				mentioned = isBotMentioned(msg.Mentions, botOpenID)
 			}
-			if chatType != "p2p" && f.cfg.RequireMentionInGroup && !mentioned {
+			if f.shouldIgnoreByMention(chatType, mentioned) {
 				return nil
 			}
 

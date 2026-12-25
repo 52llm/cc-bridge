@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	"github.com/52llm/cc-bridge/internal/config"
 	"github.com/52llm/cc-bridge/internal/types"
 )
 
@@ -274,5 +275,36 @@ func TestFeishuBotMentionMatchingAndStrip(t *testing.T) {
 	got := stripBotMentions("@_user_1 请帮我看下 @_user_2 的任务", both, botID)
 	if got != "请帮我看下 @Alice 的任务" {
 		t.Fatalf("unexpected stripped text: %q", got)
+	}
+}
+
+func TestFeishuShouldIgnoreByMention(t *testing.T) {
+	boolp := func(v bool) *bool { return &v }
+
+	// Default (nil) -> require @bot in group chats, always allow p2p.
+	defPlat := &FeishuPlatform{cfg: config.FeishuConfig{}}
+	if !defPlat.shouldIgnoreByMention("group", false) {
+		t.Fatalf("default config must ignore unmentioned group message")
+	}
+	if defPlat.shouldIgnoreByMention("group", true) {
+		t.Fatalf("default config must allow @bot group message")
+	}
+	if defPlat.shouldIgnoreByMention("p2p", false) {
+		t.Fatalf("default config must always allow p2p message")
+	}
+
+	// Explicit false -> allow all group messages even without @bot.
+	openPlat := &FeishuPlatform{cfg: config.FeishuConfig{RequireMentionInGroup: boolp(false)}}
+	if openPlat.shouldIgnoreByMention("group", false) {
+		t.Fatalf("require_mention_in_group=false must allow unmentioned group message")
+	}
+	if openPlat.shouldIgnoreByMention("group", true) {
+		t.Fatalf("require_mention_in_group=false must allow mentioned group message")
+	}
+
+	// Explicit true -> ignore unmentioned group messages.
+	strictPlat := &FeishuPlatform{cfg: config.FeishuConfig{RequireMentionInGroup: boolp(true)}}
+	if !strictPlat.shouldIgnoreByMention("group", false) {
+		t.Fatalf("require_mention_in_group=true must ignore unmentioned group message")
 	}
 }
