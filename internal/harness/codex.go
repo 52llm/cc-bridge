@@ -500,7 +500,16 @@ type codexClient struct {
 	threadEnvMu  sync.Mutex
 	threadEnvSig map[string]string
 
-	alive atomic.Bool
+	alive    atomic.Bool
+	waitOnce sync.Once
+}
+
+func (c *codexClient) waitProcess() {
+	c.waitOnce.Do(func() {
+		if c.cmd != nil {
+			_ = c.cmd.Wait()
+		}
+	})
 }
 
 func (c *codexClient) getThreadEnvSig(threadID string) (string, bool) {
@@ -638,7 +647,7 @@ func (c *codexClient) close() {
 	c.alive.Store(false)
 	_ = c.stdin.Close()
 	KillProcessGroup(c.cmd)
-	_ = c.cmd.Wait()
+	c.waitProcess()
 }
 
 func (c *codexClient) writeJSON(v any) error {
@@ -868,7 +877,7 @@ func (c *codexClient) handleEOF() {
 	}
 	c.turnsMu.Unlock()
 
-	_ = c.cmd.Wait()
+	c.waitProcess()
 }
 
 func (c *codexClient) handleServerRequest(env rpcEnvelope) {

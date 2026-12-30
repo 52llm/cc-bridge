@@ -554,6 +554,8 @@ func (e *Engine) runWithFallback(
 		return StreamResult{Err: fmt.Errorf("unknown runner %s", sess.Agent)}
 	}
 
+	mode, _ := e.effectiveSessionMode(sess, ws)
+	model, _ := e.effectiveSessionModel(sess, ws)
 	effort := sess.Effort
 	if effort == "" && sess.Agent == "codex" {
 		effort = e.cfg.Codex.ReasoningEffort
@@ -565,8 +567,8 @@ func (e *Engine) runWithFallback(
 			Prompt:          turnPrompt,
 			SessionID:       extSID,
 			WorkDir:         ws.Path,
-			Mode:            sess.Mode,
-			Model:           sess.Model,
+			Mode:            mode,
+			Model:           model,
 			ReasoningEffort: effort,
 			Images:          images,
 			Env:             turnEnv,
@@ -602,8 +604,8 @@ func (e *Engine) runWithFallback(
 		}()
 
 		label := sess.Agent
-		if sess.Model != "" {
-			label += "/" + sess.Model
+		if model != "" {
+			label += "/" + model
 		}
 		if effort != "" {
 			label += " (" + effort + ")"
@@ -640,6 +642,37 @@ func (e *Engine) runWithFallback(
 	return res
 }
 
+func (e *Engine) effectiveSessionMode(sess *types.Session, ws config.WorkspaceConfig) (types.AccessMode, bool) {
+	if sess != nil && sess.Mode != "" {
+		return sess.Mode, false
+	}
+	if ws.Mode != "" {
+		return types.AccessMode(ws.Mode), true
+	}
+	return types.ModeWorkspace, true
+}
+
+func (e *Engine) effectiveSessionModel(sess *types.Session, ws config.WorkspaceConfig) (string, bool) {
+	if sess != nil && sess.Model != "" {
+		return sess.Model, false
+	}
+	if ws.Model != "" {
+		return ws.Model, true
+	}
+	agent := ws.Agent
+	if sess != nil && sess.Agent != "" {
+		agent = sess.Agent
+	}
+	switch agent {
+	case "codex":
+		return e.cfg.Codex.Model, true
+	case "claude":
+		return e.cfg.Claude.Model, true
+	default:
+		return "", true
+	}
+}
+
 func (e *Engine) ensureActiveSession(imKey string, ws config.WorkspaceConfig) (*types.Session, error) {
 	sess, err := e.store.GetActiveSession(imKey, ws.Name)
 	if err != nil {
@@ -648,15 +681,8 @@ func (e *Engine) ensureActiveSession(imKey string, ws config.WorkspaceConfig) (*
 	if sess != nil {
 		return sess, nil
 	}
-	mode := types.AccessMode(ws.Mode)
-	model := ws.Model
-	if model == "" && ws.Agent == "codex" {
-		model = e.cfg.Codex.Model
-	}
-	if model == "" && ws.Agent == "claude" {
-		model = e.cfg.Claude.Model
-	}
-	return e.store.CreateSession(imKey, ws.Name, ws.Agent, model, mode)
+	// Leave model and mode empty so the session follows workspace config defaults until explicitly overridden via /model or /mode.
+	return e.store.CreateSession(imKey, ws.Name, ws.Agent, "", "")
 }
 
 func (e *Engine) buildUserPrompt(
@@ -794,7 +820,11 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "- **工作区**: `%s` (`%s`)\n", ws.Name, ws.Path)
 		if sess != nil {
-			model := valueOr(sess.Model, "default")
+			effModel, modelDefault := e.effectiveSessionModel(sess, ws)
+			model := valueOr(effModel, "default")
+			if modelDefault && effModel != "" {
+				model += " (默认)"
+			}
 			eff := sess.Effort
 			if eff == "" {
 				if sess.Agent == "codex" && e.cfg.Codex.ReasoningEffort != "" {
@@ -803,13 +833,18 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 					eff = "default"
 				}
 			}
+			effMode, modeDefault := e.effectiveSessionMode(sess, ws)
+			modeStr := string(effMode)
+			if modeDefault {
+				modeStr += " (默认)"
+			}
 			sid := sess.ExternalSID
 			if sid == "" {
 				sid = "（未启动）"
 			} else if len(sid) > 12 {
 				sid = sid[:12] + "…"
 			}
-			fmt.Fprintf(&sb, "- **引擎 / 模型 / 思考等级 / 模式**: `%s` / `%s` / `%s` / `%s`\n", sess.Agent, model, eff, sess.Mode)
+			fmt.Fprintf(&sb, "- **引擎 / 模型 / 思考等级 / 模式**: `%s` / `%s` / `%s` / `%s`\n", sess.Agent, model, eff, modeStr)
 			fmt.Fprintf(&sb, "- **会话 ID**: `%s` (外部 `%s`)\n", sess.ID, sid)
 		} else {
 			fmt.Fprintf(&sb, "- **默认引擎**: `%s`\n", ws.Agent)
@@ -844,7 +879,7 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 			{"/agent <codex|claude>", "切换当前工作区活跃 Harness（保留旧会话并自动续接增量上下文）", true},
 			{"/model <name|default> [effort]", "同会话内切换模型（可选同时指定思考等级）", true},
 			{"/effort <low|medium|high|xhigh|max|default>", "同会话内切换思考等级（别名 /think）", true},
-			{"/mode <ro|ws|full>", "切换当前会话权限模式", true},
+			{"/mode <ro|ws|full|default>", "切换当前会话权限模式（default 恢复跟随配置）", true},
 			{"/ws [group] / /ws use <name>", "查看或切换工作区", true},
 		}
 		for _, item := range cmds {
@@ -866,8 +901,8 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		}
 		prev, _ := e.store.GetActiveSession(imKey, ws.Name)
 		agent := ws.Agent
-		model := ws.Model
-		mode := types.AccessMode(ws.Mode)
+		model := ""
+		var mode types.AccessMode
 		if prev != nil {
 			agent = prev.Agent
 			model = prev.Model
@@ -892,7 +927,8 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 			if s.IsActive {
 				mark = "👉"
 			}
-			fmt.Fprintf(&sb, "%s `%s` · `%s` · `%s` · %s\n", mark, s.ID, s.Agent, s.Mode, s.UpdatedAt.Local().Format("01-02 15:04"))
+			effMode, _ := e.effectiveSessionMode(s, ws)
+			fmt.Fprintf(&sb, "%s `%s` · `%s` · `%s` · %s\n", mark, s.ID, s.Agent, effMode, s.UpdatedAt.Local().Format("01-02 15:04"))
 		}
 		sb.WriteString("\n使用 `/use <id>` 切换回任意会话。")
 		e.replySimple(target, "历史会话 ("+ws.Name+")", sb.String(), "blue")
@@ -936,8 +972,7 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已切换至 `%s`（恢复会话 `%s`，如期间在其他引擎有新增对话将自动带入增量上下文）。", targetAgent, existing.ID), "green")
 			return
 		}
-		mode := types.AccessMode(ws.Mode)
-		sess, err := e.store.CreateSession(imKey, ws.Name, targetAgent, "", mode)
+		sess, err := e.store.CreateSession(imKey, ws.Name, targetAgent, "", "")
 		if err != nil {
 			e.replySimple(target, e.cfg.Bridge.BotTitle, "切换引擎失败："+err.Error(), "red")
 			return
@@ -995,12 +1030,25 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 
 	case "/mode":
 		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/mode ro|ws|full`", "orange")
+			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/mode ro|ws|full|default`", "orange")
 			return
 		}
-		m, ok := types.ParseAccessMode(strings.ToLower(args[0]))
+		rawMode := strings.ToLower(args[0])
+		if rawMode == "default" || rawMode == "reset" {
+			sess, err := e.ensureActiveSession(imKey, ws)
+			if err != nil {
+				e.replySimple(target, e.cfg.Bridge.BotTitle, "操作失败："+err.Error(), "red")
+				return
+			}
+			_ = e.store.UpdateSessionMode(sess.ID, "")
+			sess.Mode = ""
+			effMode, _ := e.effectiveSessionMode(sess, ws)
+			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("当前会话权限模式已恢复跟随配置默认：`%s`", effMode), "green")
+			return
+		}
+		m, ok := types.ParseAccessMode(rawMode)
 		if !ok {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "无效模式，可选：`ro`、`ws`、`full`", "orange")
+			e.replySimple(target, e.cfg.Bridge.BotTitle, "无效模式，可选：`ro`、`ws`、`full`、`default`", "orange")
 			return
 		}
 		sess, err := e.ensureActiveSession(imKey, ws)

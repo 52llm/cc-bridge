@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	external_sid TEXT NOT NULL DEFAULT '',
 	model        TEXT NOT NULL DEFAULT '',
 	effort       TEXT NOT NULL DEFAULT '',
-	mode         TEXT NOT NULL DEFAULT 'ws',
+	mode         TEXT NOT NULL DEFAULT '',
 	is_active    INTEGER NOT NULL DEFAULT 1,
 	created_at   TEXT NOT NULL,
 	updated_at   TEXT NOT NULL

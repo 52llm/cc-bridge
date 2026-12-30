@@ -204,3 +204,45 @@ func TestRendererLongContextHintAndIMKeyAndCardActionType(t *testing.T) {
 		t.Fatalf("expected approval:approved, got %q", got)
 	}
 }
+
+func TestRendererProgressHeartbeatShowsElapsedTime(t *testing.T) {
+	if got := formatElapsed(500 * time.Millisecond); got != "" {
+		t.Fatalf("expected empty for <1s, got %q", got)
+	}
+	if got := formatElapsed(18 * time.Second); got != "18s" {
+		t.Fatalf("expected 18s, got %q", got)
+	}
+	if got := formatElapsed(85 * time.Second); got != "1m25s" {
+		t.Fatalf("expected 1m25s, got %q", got)
+	}
+
+	fp := &fakePlatform{}
+	r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "Bot", "codex", RenderOptions{
+		Stream:            true,
+		ShowTools:         true,
+		UpdateInterval:    30 * time.Millisecond,
+		HeartbeatInterval: 100 * time.Millisecond,
+	})
+	events := make(chan types.Event, 4)
+	go func() {
+		events <- types.Event{Kind: types.EventTool, ToolName: "运行 `sleep`", ToolState: "start"}
+		time.Sleep(1150 * time.Millisecond)
+		events <- types.Event{Kind: types.EventDone, SessionID: "th_hb", Text: "完成"}
+		close(events)
+	}()
+
+	res := r.Consume(context.Background(), events)
+	if res.Err != nil {
+		t.Fatalf("unexpected err: %v", res.Err)
+	}
+	foundElapsed := false
+	for _, upd := range fp.updated {
+		if strings.Contains(upd.Markdown, "运行 `sleep`") && strings.Contains(upd.Markdown, "（1s）") {
+			foundElapsed = true
+			break
+		}
+	}
+	if !foundElapsed {
+		t.Fatalf("expected periodic heartbeat card update with elapsed time (1s), got updates=%+v", fp.updated)
+	}
+}

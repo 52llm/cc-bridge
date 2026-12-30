@@ -24,21 +24,23 @@ type StreamResult struct {
 }
 
 type RenderOptions struct {
-	Stream         bool
-	ShowTools      bool
-	AllowSilent    bool
-	UpdateInterval time.Duration
+	Stream            bool
+	ShowTools         bool
+	AllowSilent       bool
+	UpdateInterval    time.Duration
+	HeartbeatInterval time.Duration
 }
 
 type StreamRenderer struct {
-	platform       im.Platform
-	target         types.Target
-	title          string
-	agentLabel     string
-	stream         bool
-	showTools      bool
-	allowSilent    bool
-	updateInterval time.Duration
+	platform          im.Platform
+	target            types.Target
+	title             string
+	agentLabel        string
+	stream            bool
+	showTools         bool
+	allowSilent       bool
+	updateInterval    time.Duration
+	heartbeatInterval time.Duration
 }
 
 func NewStreamRenderer(platform im.Platform, target types.Target, title, agentLabel string, opts RenderOptions) *StreamRenderer {
@@ -46,21 +48,37 @@ func NewStreamRenderer(platform im.Platform, target types.Target, title, agentLa
 	if interval <= 0 {
 		interval = 400 * time.Millisecond
 	}
+	heartbeat := opts.HeartbeatInterval
+	if heartbeat <= 0 {
+		heartbeat = 5 * time.Second
+	}
 	stream := opts.Stream
 	if opts.AllowSilent {
 		// Suppress mid-turn progress cards so silent cron runs never emit orphan messages.
 		stream = false
 	}
 	return &StreamRenderer{
-		platform:       platform,
-		target:         target,
-		title:          title,
-		agentLabel:     agentLabel,
-		stream:         stream,
-		showTools:      opts.ShowTools,
-		allowSilent:    opts.AllowSilent,
-		updateInterval: interval,
+		platform:          platform,
+		target:            target,
+		title:             title,
+		agentLabel:        agentLabel,
+		stream:            stream,
+		showTools:         opts.ShowTools,
+		allowSilent:       opts.AllowSilent,
+		updateInterval:    interval,
+		heartbeatInterval: heartbeat,
 	}
+}
+
+func formatElapsed(d time.Duration) string {
+	sec := int(d.Seconds())
+	if sec < 1 {
+		return ""
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	return fmt.Sprintf("%dm%02ds", sec/60, sec%60)
 }
 
 func isSilentOutput(text string) bool {
@@ -86,9 +104,10 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		cardMsgID   string
 		dirty       bool
 		lastFlush   time.Time
-		toolHistory []string
-		activeTool  string
-		toolCalls   []types.ToolCall
+		toolHistory     []string
+		activeTool      string
+		activeToolStart time.Time
+		toolCalls       []types.ToolCall
 	)
 	const maxRecordedToolCalls = 100
 
@@ -136,27 +155,48 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 
 	buildProgressMarkdown := func() string {
 		var sb strings.Builder
+		toolElapsed := ""
+		if activeTool != "" && !activeToolStart.IsZero() {
+			toolElapsed = formatElapsed(time.Since(activeToolStart))
+		}
 		if textBuf.Len() > 0 {
 			sb.WriteString(textBuf.String())
 			if r.showTools && activeTool != "" {
 				sb.WriteString("\n\n---\n⏳ *")
 				sb.WriteString(activeTool)
-				sb.WriteString("…*")
+				sb.WriteString("…")
+				if toolElapsed != "" {
+					sb.WriteString("（")
+					sb.WriteString(toolElapsed)
+					sb.WriteString("）")
+				}
+				sb.WriteString("*")
 			} else {
 				sb.WriteString("\n\n*▌ 生成中…*")
 			}
 			return sb.String()
 		}
-		sb.WriteString("⏳ **正在分析处理中…**\n")
+		totalElapsed := formatElapsed(time.Since(start))
+		if totalElapsed != "" {
+			fmt.Fprintf(&sb, "⏳ **正在分析处理中…（%s）**\n", totalElapsed)
+		} else {
+			sb.WriteString("⏳ **正在分析处理中…**\n")
+		}
 		if r.showTools && len(toolHistory) > 0 {
 			sb.WriteByte('\n')
 			startIdx := 0
 			if len(toolHistory) > 5 {
 				startIdx = len(toolHistory) - 5
 			}
-			for _, item := range toolHistory[startIdx:] {
+			slice := toolHistory[startIdx:]
+			for i, item := range slice {
 				sb.WriteString("- ")
 				sb.WriteString(item)
+				if i == len(slice)-1 && toolElapsed != "" && strings.HasPrefix(item, "⏳ ") {
+					sb.WriteString("（")
+					sb.WriteString(toolElapsed)
+					sb.WriteString("）")
+				}
 				sb.WriteByte('\n')
 			}
 		}
@@ -191,6 +231,7 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 			case types.EventDelta:
 				textBuf.WriteString(ev.Text)
 				activeTool = ""
+				activeToolStart = time.Time{}
 				if r.stream {
 					dirty = true
 					if cardMsgID == "" || time.Since(lastFlush) >= r.updateInterval {
@@ -230,10 +271,12 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 					switch ev.ToolState {
 					case "start":
 						activeTool = ev.ToolName
+						activeToolStart = time.Now()
 						toolHistory = append(toolHistory, "⏳ "+ev.ToolName)
 					case "done":
 						if activeTool == ev.ToolName {
 							activeTool = ""
+							activeToolStart = time.Time{}
 						}
 						if len(toolHistory) > 0 {
 							last := len(toolHistory) - 1
@@ -272,6 +315,8 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		case <-tickerC:
 			if dirty {
 				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", false, false)
+			} else if cardMsgID != "" && time.Since(lastFlush) >= r.heartbeatInterval {
+				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
 			}
 		case <-ctx.Done():
 			finalErr = ctx.Err()
