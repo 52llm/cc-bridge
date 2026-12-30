@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/52llm/cc-bridge/internal/cron"
 	"github.com/52llm/cc-bridge/internal/im"
 	"github.com/52llm/cc-bridge/internal/types"
 )
@@ -76,9 +77,6 @@ func TestNonStreamingRendererSendsOnlyFinalAnswer(t *testing.T) {
 	if strings.Contains(md, "运行 `ls`") || strings.Contains(md, "我先检查一下") {
 		t.Fatalf("tool or intermediate commentary leaked into final card: %q", md)
 	}
-	if len(res.ToolCalls) != 1 || res.ToolCalls[0].Name != "运行 `ls`" || res.ToolCalls[0].Status != "done" {
-		t.Fatalf("expected structured ToolCalls even in non-streaming mode, got %+v", res.ToolCalls)
-	}
 }
 
 func TestAllowSilentSuppressesSentinelOutputs(t *testing.T) {
@@ -86,9 +84,9 @@ func TestAllowSilentSuppressesSentinelOutputs(t *testing.T) {
 	for _, out := range cases {
 		fp := &fakePlatform{}
 		r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "⏰ 余额巡检", "codex", RenderOptions{
-			Stream:         true, // even if stream=true, AllowSilent disables mid-turn cards
+			Stream:         true, // even if stream=true, SuppressFinal disables mid-turn cards
 			ShowTools:      true,
-			AllowSilent:    true,
+			SuppressFinal:  cron.IsSilentOutput,
 			UpdateInterval: 10 * time.Millisecond,
 		})
 		events := make(chan types.Event, 4)
@@ -107,18 +105,14 @@ func TestAllowSilentSuppressesSentinelOutputs(t *testing.T) {
 		if len(fp.sent) != 0 || len(fp.updated) != 0 {
 			t.Fatalf("case %q: expected 0 sent/updated messages, got sent=%d updated=%d", out, len(fp.sent), len(fp.updated))
 		}
-		rec := buildTurnRecord("cron:1", "feishu:oc_1", "ws", "codex", "u1", "cron", "check", res)
-		if rec.Status != "silent" {
-			t.Fatalf("case %q: expected turn status=silent, got %q", out, rec.Status)
-		}
 	}
 }
 
 func TestAllowSilentStillSendsRealAlert(t *testing.T) {
 	fp := &fakePlatform{}
 	r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "⏰ 余额巡检", "codex", RenderOptions{
-		Stream:      true,
-		AllowSilent: true,
+		Stream:        true,
+		SuppressFinal: cron.IsSilentOutput,
 	})
 	events := make(chan types.Event, 2)
 	events <- types.Event{Kind: types.EventDone, SessionID: "th_a", Text: "🔴 红色告警：可用余额低于阈值（非 NO_ALERT）"}
@@ -175,13 +169,9 @@ func TestRendererRecordsDeliveryErrOnSendFailure(t *testing.T) {
 	if res.DeliveryErr == nil {
 		t.Fatalf("expected DeliveryErr to be populated on Send failure")
 	}
-	rec := buildTurnRecord("s1", "feishu:oc_1", "ws", "codex", "u1", "im", "q", res)
-	if rec.Status != "error" || !strings.Contains(rec.ErrorText, "deliver response") {
-		t.Fatalf("expected turn record status=error with delivery error, got status=%q err=%q", rec.Status, rec.ErrorText)
-	}
 }
 
-func TestRendererLongContextHintAndIMKeyAndCardActionType(t *testing.T) {
+func TestRendererLongContextHintAndIMKey(t *testing.T) {
 	fp := &fakePlatform{}
 	r := NewStreamRenderer(fp, types.Target{Platform: "fake", ChatID: "oc_1"}, "Bot", "codex", RenderOptions{Stream: false})
 	events := make(chan types.Event, 3)
@@ -199,9 +189,6 @@ func TestRendererLongContextHintAndIMKeyAndCardActionType(t *testing.T) {
 	}
 	if got := buildIMKey(grpQuoted, true); got != "feishu:oc_grp:om_root" {
 		t.Fatalf("expected thread-isolated key when thread_isolation=true, got %q", got)
-	}
-	if got := cardActionType(map[string]any{"approval_id": "apr_1", "decision": "approved"}); got != "approval:approved" {
-		t.Fatalf("expected approval:approved, got %q", got)
 	}
 }
 

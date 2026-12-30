@@ -3,30 +3,42 @@
 
 [bridge]
 data_dir = "~/.cc-bridge"
-global_skills_dir = "~/.cc-bridge/skills"
 bot_title = "CC Bridge"
 idle_timeout_sec = 300
 max_timeout_sec = 1800
 max_concurrent_runs = 4
 default_agent = "codex"
 default_workspace = "main"
-steer_on_busy = true
+# "quote" (default): only steer in-flight turn when replying/quoting it; "always" | "off"
+steer_mode = "quote"
 # Set stream = false to send only the final reply without streaming or tool progress.
 stream = true
 show_tools = true
 card_update_interval_ms = 400
+# Expose local MCP Streamable HTTP tools (send/cron) to each harness turn without mutating user configs.
+mcp_bridge = true
+# Set true to prompt Feishu interactive Allow/Deny cards for tool approvals in non-full modes.
+interactive_approval = false
+
+# Optional built-in cron trigger plugin (enabled by default).
+# Set enabled = false to run cc-bridge as a pure IM-to-Harness bridge without scheduling.
+# [cron]
+# enabled = true
+# misfire_grace_sec = 300
 
 [im.feishu]
 app_id = "${FEISHU_APP_ID}"
 app_secret = "${FEISHU_APP_SECRET}"
 # Who can talk to the bot. Empty = allow everyone (team mode); list open_id(s) for personal/restricted mode.
 allowed_users = ["${FEISHU_ALLOWED_USER}"]
-# Optional: restrict bridge-admin slash commands (/agent /model /effort /mode /ws) and global /cron.
+# Optional: restrict bridge-admin slash commands (/agent) and global /cron.
 # Empty = every allowed user is a bridge admin (personal mode).
 # admin_users = ["${FEISHU_ADMIN_USER}"]
 # Default true: in group chats, only respond when the bot itself is @mentioned
 # (ignores plain messages, @other-user, and @all). Set false to respond to all group messages.
 require_mention_in_group = true
+coalesce_window_ms = 800
+image_stage_timeout_sec = 15
 ack_emoji = "OnIt"
 
 [codex]
@@ -46,6 +58,10 @@ bin = "claude"
 # config_dir = "~/.claude"
 # model = ""
 
+# Optional: generic ACP (Agent Client Protocol) harnesses (e.g. qoder, opencode).
+# [acp.qoder]
+# command = ["qoder", "acp"]
+
 # Optional: external interactive card action hook.
 # cc-bridge forwards verified operator identity via stdin JSON and CC_BRIDGE_SENDER_ID env var;
 # business-level authorization lives in your hook handler.
@@ -54,7 +70,6 @@ bin = "claude"
 # card_action_workdir = "/path/to/your/repo"
 
 [workspaces.main]
-group = "work"
 path = "/path/to/your/repo"
 agent = "codex"
 mode = "ws"

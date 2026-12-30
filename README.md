@@ -1,14 +1,14 @@
 # cc-bridge
 
-极简通用 IM–Harness 桥接守护进程（Go 单二进制，零 CGO）。
+极简通用 **IM–Harness 桥接 + Cron 定时触发**守护进程（Go 单二进制，零 CGO）。
 
-## 特性
+## 定位与特性
 
-- **薄桥接，重放权**：飞书官方 SDK 长连接 + Codex `app-server`（常驻单例、真流式 delta、运行中 `turn/steer` 插话、`turn/interrupt` 优雅中断）与 Claude Code（`stream-json` + `--resume`），直接复用本机标准 `~/.codex/` 与 `~/.claude/` 配置。
-- **单二进制闭环**：`cc-bridge daemon`、`cc-bridge send`、`cc-bridge cron`、`cc-bridge status`、`cc-bridge turns`、`cc-bridge doctor`。
-- **结构化运行轨迹与回调审计**：无论是否开启流式/工具展示，SQLite 自动记录每轮对话与定时任务的耗时、token、工具调用序列与状态，以及交互卡片回调审计，支持 `cc-bridge turns --json` 只读导出。
-- **流式或纯终稿 Card 2.0**：支持 400ms 节流流式更新工具进度，也可设 `stream = false` / `show_tools = false` 仅发送最终回复。
-- **纯桥接边界，业务权限自治**：桥接层只管谁能对话（`allowed_users`）与谁能改桥接运行态（`admin_users`），并在每轮调用与卡片回调中客观透传飞书验签身份（`CC_BRIDGE_SENDER_ID`、`CC_BRIDGE_CHAT_ID`、`CC_BRIDGE_CHAT_TYPE`、`CC_BRIDGE_MSG_ID`、`CC_BRIDGE_SESSION_KEY`、`CC_BRIDGE_WORKSPACE`），业务侧按需自行鉴权（无论是简单超管还是细粒度动态台账）。
+- **薄桥接，重放权**：飞书官方 SDK 长连接 + **Codex `app-server`**（常驻单例、真流式 delta、显式引用 `turn/steer` 插话、`turn/interrupt` 中断）+ **Claude Code**（常驻双向 `stream-json` + `stdio` 审批）+ **通用 ACP Runner**（按需接入 Qoder 等支持 Agent Client Protocol 的 Harness）。直接复用本机原生配置，绝不修改供应商账号与数据。
+- **Cron 2.0（可插拔，SQLite 持久化）**：支持 `[cron] enabled = true/false` 开关、`once`（`--at 18:30` / `--in 2h`）与 `cron`（支持 `;` 多时段）双调度模式、`remind`（0 Token 文本提醒）/ `exec`（0 Token Shell 巡检）/ `agent`（支持 `stateless` 与 `job` 级持久会话 + `NO_ALERT` 静默）三类任务，以及 `misfire_grace_sec` 宽限补跑。
+- **飞书 Card 2.0 体验**：原生 `streaming_mode`、聊天列表 `summary`、运行中一键「停止」按钮、≥3 工具自动折叠、≤4 表格自动拆卡与失败降级、邮箱脱敏（规避企业租户 `400 EMAIL_ADDRESS` 审核拦截）、出站卡片原文缓存以支持引用追问、连续消息防抖合并、裸图片暂存等配文、撤回消息过滤。
+- **本地 MCP Streamable HTTP 工具面 + 交互审批卡**：Daemon 内置 `127.0.0.1` 轻量 MCP 工具面（`bridge_send_message` / `bridge_send_file` / `bridge_cron_*`）内存投影给当前 Turn；可选开启 `interactive_approval = true` 在飞书弹出「允许 / 拒绝」审批卡；同时完整保留外部 `[hooks] card_action_command` 透传。
+- **单二进制闭环**：`cc-bridge daemon`、`cc-bridge send`、`cc-bridge cron`、`cc-bridge status`、`cc-bridge service`（macOS `launchd` / Linux `systemd --user`）。
 
 ## 构建
 
@@ -26,19 +26,18 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o cc-
 # 复制示例配置并按需修改
 cp config.example.toml ~/.cc-bridge/config.toml
 
-# 启动守护进程
+# 前台运行或安装为系统常驻服务
 cc-bridge daemon --config ~/.cc-bridge/config.toml
+cc-bridge service install --config ~/.cc-bridge/config.toml && cc-bridge service start
 
-# 环境体检与双引擎 Skill 同步
-cc-bridge doctor --config ~/.cc-bridge/config.toml --check-ws --sync-skills
+# 查看运行状态
 cc-bridge status --config ~/.cc-bridge/config.toml --json
 
-# 只读导出近期结构化对话/定时任务轨迹（含耗时、token、工具调用与状态）
-cc-bridge turns --config ~/.cc-bridge/config.toml --since 7d --limit 50 --json
-
-# 子进程反向发送文件/图片到当前聊天
+# 子进程反向发送消息/卡片/文件/图片到当前聊天
 cc-bridge send --session feishu:oc_xxx --file /tmp/report.csv --text "已导出明细"
 
-# 子进程代建定时巡检任务（支持分号分隔多时段；条件告警任务若仅回复 NO_ALERT 则静默跳过发送）
-cc-bridge cron add --name "日报巡检" --expr "0 10 * * *; 30 14 * * *" --ws main --prompt "检查异常，无异常回复 NO_ALERT"
+# Cron 2.0 示例
+cc-bridge cron add --name "喝水提醒" --in 30m --kind remind --prompt "站起来活动一下"
+cc-bridge cron add --name "磁盘检查" --expr "0 * * * *" --kind exec --cmd "df -h | awk '\$5+0>85'"
+cc-bridge cron add --name "日报巡检" --expr "0 10 * * *; 30 14 * * *" --ws main --session-mode job --prompt "检查异常，无异常回复 NO_ALERT"
 ```

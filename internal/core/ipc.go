@@ -6,8 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -40,16 +41,21 @@ type IPCSendReq struct {
 }
 
 type IPCCronAddReq struct {
-	Name        string `json:"name"`
-	Expr        string `json:"expr"`
-	Timezone    string `json:"timezone,omitempty"`
-	Workspace   string `json:"workspace"`
-	Agent       string `json:"agent,omitempty"`
-	OwnerID     string `json:"owner_id,omitempty"`
-	Prompt      string `json:"prompt"`
-	TargetIMKey string `json:"target_im_key"`
-	MaxRuns     int    `json:"max_runs,omitempty"`
-	ExpiresAt   string `json:"expires_at,omitempty"`
+	Name         string `json:"name"`
+	ScheduleType string `json:"schedule_type,omitempty"` // "cron" | "once"
+	Expr         string `json:"expr,omitempty"`
+	RunAt        string `json:"run_at,omitempty"`
+	Timezone     string `json:"timezone,omitempty"`
+	Kind         string `json:"kind,omitempty"` // "agent" | "remind" | "exec"
+	Workspace    string `json:"workspace"`
+	Agent        string `json:"agent,omitempty"`
+	OwnerID      string `json:"owner_id,omitempty"`
+	Prompt       string `json:"prompt,omitempty"`
+	Command      string `json:"command,omitempty"`
+	SessionMode  string `json:"session_mode,omitempty"` // "stateless" | "job"
+	TargetIMKey  string `json:"target_im_key"`
+	MaxRuns      int    `json:"max_runs,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
 }
 
 func NewIPCServer(sockPath string, engine *Engine) (*IPCServer, error) {
@@ -76,11 +82,13 @@ func NewIPCServer(sockPath string, engine *Engine) (*IPCServer, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/send", s.handleSend)
-	mux.HandleFunc("/v1/cron/list", s.handleCronList)
-	mux.HandleFunc("/v1/cron/add", s.handleCronAdd)
-	mux.HandleFunc("/v1/cron/delete", s.handleCronDelete)
-	mux.HandleFunc("/v1/cron/toggle", s.handleCronToggle)
-	mux.HandleFunc("/v1/cron/run", s.handleCronRun)
+	if engine != nil && engine.cronEnabled() {
+		mux.HandleFunc("/v1/cron/list", s.handleCronList)
+		mux.HandleFunc("/v1/cron/add", s.handleCronAdd)
+		mux.HandleFunc("/v1/cron/delete", s.handleCronDelete)
+		mux.HandleFunc("/v1/cron/toggle", s.handleCronToggle)
+		mux.HandleFunc("/v1/cron/run", s.handleCronRun)
+	}
 
 	s.server = &http.Server{
 		Handler:           mux,
@@ -113,10 +121,10 @@ func (s *IPCServer) Start() error {
 	s.listener = ln
 	go func() {
 		if err := s.server.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("[ipc] server error: %v", err)
+			slog.Warn("ipc server error", "err", err)
 		}
 	}()
-	log.Printf("[ipc] listening on %s (perm=%04o)", s.sockPath, perm)
+	slog.Info("ipc listening", "sock", s.sockPath, "perm", fmt.Sprintf("%04o", perm))
 	return nil
 }
 
@@ -274,35 +282,20 @@ func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *IPCServer) canAccessCronJobIPC(isAdmin bool, job types.CronJob) bool {
-	if isAdmin {
-		return true
-	}
-	if !s.engine.IsSessionActive(job.TargetIMKey) {
-		return false
-	}
-	if job.OwnerID != "" && s.engine.cfg.IsBridgeAdmin(job.OwnerID) {
-		return false
-	}
-	return true
-}
-
 func (s *IPCServer) handleCronList(w http.ResponseWriter, r *http.Request) {
 	isAdmin, ok := s.authenticate(r)
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
-	allJobs, err := s.engine.store.ListCronJobs()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	if !s.engine.cronEnabled() {
+		writeJSONError(w, http.StatusNotFound, "cron plugin disabled")
 		return
 	}
-	jobs := make([]types.CronJob, 0, len(allJobs))
-	for _, j := range allJobs {
-		if s.canAccessCronJobIPC(isAdmin, j) {
-			jobs = append(jobs, j)
-		}
+	jobs, err := s.engine.cron.svc.List(s.engine.cronIPCScope(isAdmin))
+	if err != nil {
+		writeCronError(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "jobs": jobs})
 }
@@ -317,73 +310,36 @@ func (s *IPCServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
+	if !s.engine.cronEnabled() {
+		writeJSONError(w, http.StatusNotFound, "cron plugin disabled")
+		return
+	}
 	var req IPCCronAddReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	if req.Name == "" || req.Expr == "" || req.Prompt == "" || req.TargetIMKey == "" {
-		writeJSONError(w, http.StatusBadRequest, "name, expr, prompt, target_im_key are required")
-		return
-	}
-
-	ownerID := strings.TrimSpace(req.OwnerID)
-	if !isAdmin {
-		activeSender, active := s.engine.ActiveSessionSender(req.TargetIMKey)
-		if !active {
-			writeJSONError(w, http.StatusForbidden, "scoped token can only create cron jobs for its own active session")
-			return
-		}
-		ownerID = activeSender
-	}
-
-	if err := cron.ValidateExpr(req.Expr); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid cron expr: "+err.Error())
-		return
-	}
-	if req.MaxRuns < 0 {
-		writeJSONError(w, http.StatusBadRequest, "max_runs must be >= 0")
-		return
-	}
-	expiresAt, err := cron.ParseExpiresAt(req.ExpiresAt, req.Timezone)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	wsName := req.Workspace
-	if !isAdmin {
-		wsName = s.engine.cfg.Bridge.DefaultWorkspace
-	}
-	if wsName == "" {
-		wsName = s.engine.cfg.Bridge.DefaultWorkspace
-	}
-	ws, exists := s.engine.cfg.Workspaces[wsName]
-	if !exists {
-		writeJSONError(w, http.StatusBadRequest, "unknown workspace: "+wsName)
-		return
-	}
-	agent := req.Agent
-	if agent == "" {
-		agent = ws.Agent
-	}
-	job, err := s.engine.store.UpsertCronJob(types.CronJob{
-		Name:        req.Name,
-		Expr:        req.Expr,
-		Timezone:    req.Timezone,
-		Workspace:   wsName,
-		Agent:       agent,
-		OwnerID:     ownerID,
-		Prompt:      req.Prompt,
-		TargetIMKey: req.TargetIMKey,
-		Enabled:     true,
-		MaxRuns:     req.MaxRuns,
-		ExpiresAt:   expiresAt,
+	job, err := s.engine.cron.svc.Add(s.engine.cronIPCScope(isAdmin), cron.AddRequest{
+		Name:         req.Name,
+		ScheduleType: req.ScheduleType,
+		Expr:         req.Expr,
+		RunAt:        req.RunAt,
+		Timezone:     req.Timezone,
+		Kind:         req.Kind,
+		Workspace:    req.Workspace,
+		Agent:        req.Agent,
+		OwnerID:      req.OwnerID,
+		Prompt:       req.Prompt,
+		Command:      req.Command,
+		SessionMode:  req.SessionMode,
+		TargetIMKey:  req.TargetIMKey,
+		MaxRuns:      req.MaxRuns,
+		ExpiresAt:    req.ExpiresAt,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeCronError(w, err)
 		return
 	}
-	_ = s.engine.scheduler.Reload()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
 }
 
@@ -397,6 +353,10 @@ func (s *IPCServer) handleCronDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
+	if !s.engine.cronEnabled() {
+		writeJSONError(w, http.StatusNotFound, "cron plugin disabled")
+		return
+	}
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -404,25 +364,11 @@ func (s *IPCServer) handleCronDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id is required")
 		return
 	}
-	job, err := s.engine.store.GetCronJob(req.ID)
+	deleted, err := s.engine.cron.svc.Delete(s.engine.cronIPCScope(isAdmin), req.ID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeCronError(w, err)
 		return
 	}
-	if job == nil {
-		writeJSONError(w, http.StatusNotFound, "cron job not found")
-		return
-	}
-	if !s.canAccessCronJobIPC(isAdmin, *job) {
-		writeJSONError(w, http.StatusForbidden, "cannot delete foreign cron job")
-		return
-	}
-	deleted, err := s.engine.store.DeleteCronJob(req.ID)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_ = s.engine.scheduler.Reload()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": deleted})
 }
 
@@ -436,6 +382,10 @@ func (s *IPCServer) handleCronToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
+	if !s.engine.cronEnabled() {
+		writeJSONError(w, http.StatusNotFound, "cron plugin disabled")
+		return
+	}
 	var req struct {
 		ID      string `json:"id"`
 		Enabled bool   `json:"enabled"`
@@ -444,25 +394,11 @@ func (s *IPCServer) handleCronToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id is required")
 		return
 	}
-	job, err := s.engine.store.GetCronJob(req.ID)
+	updated, err := s.engine.cron.svc.SetEnabled(s.engine.cronIPCScope(isAdmin), req.ID, req.Enabled)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeCronError(w, err)
 		return
 	}
-	if job == nil {
-		writeJSONError(w, http.StatusNotFound, "cron job not found")
-		return
-	}
-	if !s.canAccessCronJobIPC(isAdmin, *job) {
-		writeJSONError(w, http.StatusForbidden, "cannot modify foreign cron job")
-		return
-	}
-	updated, err := s.engine.store.SetCronJobEnabled(req.ID, req.Enabled)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_ = s.engine.scheduler.Reload()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": updated})
 }
 
@@ -476,6 +412,10 @@ func (s *IPCServer) handleCronRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized bridge token")
 		return
 	}
+	if !s.engine.cronEnabled() {
+		writeJSONError(w, http.StatusNotFound, "cron plugin disabled")
+		return
+	}
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -483,24 +423,24 @@ func (s *IPCServer) handleCronRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "id is required")
 		return
 	}
-	job, err := s.engine.store.GetCronJob(req.ID)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if job == nil {
-		writeJSONError(w, http.StatusNotFound, "cron job not found")
-		return
-	}
-	if !s.canAccessCronJobIPC(isAdmin, *job) {
-		writeJSONError(w, http.StatusForbidden, "cannot trigger foreign cron job")
-		return
-	}
-	if err := s.engine.scheduler.RunNow(context.Background(), req.ID); err != nil {
-		writeJSONError(w, http.StatusNotFound, err.Error())
+	if err := s.engine.cron.svc.RunNow(context.Background(), s.engine.cronIPCScope(isAdmin), req.ID); err != nil {
+		writeCronError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeCronError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, cron.ErrInvalidInput):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, cron.ErrForbidden):
+		writeJSONError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, cron.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

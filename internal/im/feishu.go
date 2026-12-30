@@ -161,7 +161,8 @@ func NewFeishuPlatform(cfg config.FeishuConfig) (*FeishuPlatform, error) {
 	if strings.TrimSpace(cfg.AppID) == "" || strings.TrimSpace(cfg.AppSecret) == "" {
 		return nil, fmt.Errorf("feishu app_id / app_secret is empty")
 	}
-	cli := lark.NewClient(cfg.AppID, cfg.AppSecret)
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	cli := lark.NewClient(cfg.AppID, cfg.AppSecret, lark.WithHttpClient(httpClient))
 	return &FeishuPlatform{
 		cfg:     cfg,
 		client:  cli,
@@ -192,7 +193,20 @@ func (f *FeishuPlatform) dedup(msgID string) bool {
 }
 
 func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard CardActionHandler) error {
+	coalescer := newInboundCoalescer(
+		time.Duration(f.cfg.EffectiveCoalesceWindowMs())*time.Millisecond,
+		time.Duration(f.cfg.EffectiveImageStageTimeoutSec())*time.Second,
+		onMsg,
+	)
+	defer coalescer.Stop()
+
 	handler := dispatcher.NewEventDispatcher("", "").
+		OnP2MessageRecalledV1(func(_ context.Context, event *larkim.P2MessageRecalledV1) error {
+			if event != nil && event.Event != nil {
+				coalescer.MarkRecalled(strPtr(event.Event.MessageId))
+			}
+			return nil
+		}).
 		OnP2MessageReceiveV1(func(_ context.Context, event *larkim.P2MessageReceiveV1) error {
 			if event == nil || event.Event == nil || event.Event.Message == nil || event.Event.Sender == nil {
 				return nil
@@ -243,8 +257,8 @@ func (f *FeishuPlatform) Start(ctx context.Context, onMsg MessageHandler, onCard
 				Attachments: atts,
 				ReceivedAt:  time.Now(),
 			}
-			// Dispatch asynchronously so WS event loop never stalls.
-			go onMsg(in)
+			// Buffer through coalescer / image stager so WS event loop never stalls.
+			coalescer.Submit(in)
 			return nil
 		}).
 		OnP2CardActionTrigger(func(cctx context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
@@ -354,7 +368,14 @@ func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg type
 	var firstID string
 	for i, chunk := range chunks {
 		partTitle := formatPartTitle(msg.Title, i, len(chunks))
-		id, err := f.sendMarkdownCardWithFallback(ctx, target, partTitle, chunk, msg.Template)
+		partMsg := msg
+		partMsg.Title = partTitle
+		partMsg.Markdown = chunk
+		if i < len(chunks)-1 {
+			partMsg.StopRunKey = ""
+			partMsg.ToolSteps = nil
+		}
+		id, err := f.sendMarkdownCardWithFallback(ctx, target, partMsg)
 		if err != nil {
 			return firstID, err
 		}
@@ -372,8 +393,8 @@ func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg type
 	return firstID, nil
 }
 
-func (f *FeishuPlatform) sendMarkdownCardWithFallback(ctx context.Context, target types.Target, title, markdown, template string) (string, error) {
-	cardJSON, err := json.Marshal(BuildMarkdownCard(title, markdown, template))
+func (f *FeishuPlatform) sendMarkdownCardWithFallback(ctx context.Context, target types.Target, msg types.OutboundMsg) (string, error) {
+	cardJSON, err := json.Marshal(BuildMarkdownCardFromOutbound(msg))
 	if err != nil {
 		return "", err
 	}
@@ -388,9 +409,10 @@ func (f *FeishuPlatform) sendMarkdownCardWithFallback(ctx context.Context, targe
 	log.Printf("[feishu] card send failed (%v); attempting fallback delivery", sendErr)
 
 	// Fallback 1: wrap markdown tables as code blocks to bypass Feishu card table limits.
-	if countMarkdownTables(markdown) > 0 {
-		degraded := degradeMarkdownTablesToCodeBlocks(markdown)
-		degradedJSON, mErr := json.Marshal(BuildMarkdownCard(title, degraded, template))
+	if countMarkdownTables(msg.Markdown) > 0 {
+		degraded := msg
+		degraded.Markdown = degradeMarkdownTablesToCodeBlocks(msg.Markdown)
+		degradedJSON, mErr := json.Marshal(BuildMarkdownCardFromOutbound(degraded))
 		if mErr == nil {
 			if id2, err2 := f.sendPayload(ctx, target, larkim.MsgTypeInteractive, string(degradedJSON)); err2 == nil {
 				log.Printf("[feishu] card send succeeded after degrading tables to code blocks")
@@ -402,7 +424,7 @@ func (f *FeishuPlatform) sendMarkdownCardWithFallback(ctx context.Context, targe
 	}
 
 	// Fallback 2: split and deliver as plain text messages so replies are never silently dropped.
-	textID, textErr := f.sendPlainTextFallback(ctx, target, title, markdown)
+	textID, textErr := f.sendPlainTextFallback(ctx, target, msg.Title, msg.Markdown)
 	if textErr != nil {
 		return "", fmt.Errorf("%w (plain text fallback failed: %v)", sendErr, textErr)
 	}
@@ -493,7 +515,7 @@ func (f *FeishuPlatform) Update(ctx context.Context, msgID string, msg types.Out
 	}
 	card := msg.RawCard
 	if card == nil {
-		card = BuildMarkdownCard(msg.Title, msg.Markdown, msg.Template)
+		card = BuildMarkdownCardFromOutbound(msg)
 	}
 	cardJSON, err := json.Marshal(card)
 	if err != nil {
@@ -508,8 +530,9 @@ func (f *FeishuPlatform) Update(ctx context.Context, msgID string, msg types.Out
 		return patchErr
 	}
 	if countMarkdownTables(msg.Markdown) > 0 {
-		degraded := degradeMarkdownTablesToCodeBlocks(msg.Markdown)
-		if degradedJSON, mErr := json.Marshal(BuildMarkdownCard(msg.Title, degraded, msg.Template)); mErr == nil {
+		degraded := msg
+		degraded.Markdown = degradeMarkdownTablesToCodeBlocks(msg.Markdown)
+		if degradedJSON, mErr := json.Marshal(BuildMarkdownCardFromOutbound(degraded)); mErr == nil {
 			if err2 := f.patchCardPayload(ctx, msgID, string(degradedJSON)); err2 == nil {
 				log.Printf("[feishu] card update succeeded after degrading tables msg_id=%s", msgID)
 				f.notifySent(msgID, types.Target{}, msg)
@@ -711,9 +734,22 @@ func (f *FeishuPlatform) Upload(ctx context.Context, target types.Target, filePa
 
 // BuildMarkdownCard constructs a clean Feishu Card 2.0 payload.
 func BuildMarkdownCard(title, markdown, template string) map[string]any {
+	return BuildMarkdownCardFromOutbound(types.OutboundMsg{
+		Title:    title,
+		Markdown: markdown,
+		Template: template,
+	})
+}
+
+// BuildMarkdownCardFromOutbound builds a Feishu Card 2.0 payload with native
+// streaming_mode, chat-list summary, email masking, collapsible tool panels,
+// and an optional in-flight Stop button.
+func BuildMarkdownCardFromOutbound(msg types.OutboundMsg) map[string]any {
+	template := msg.Template
 	if template == "" {
 		template = "blue"
 	}
+	markdown := msg.Markdown
 	// Keep within Feishu interactive card payload safety limit (~30KB JSON).
 	const maxBodyBytes = 20000
 	if len(markdown) > maxBodyBytes {
@@ -722,26 +758,77 @@ func BuildMarkdownCard(title, markdown, template string) map[string]any {
 	if strings.TrimSpace(markdown) == "" {
 		markdown = "…"
 	}
+	markdown = MaskEmails(markdown)
+	summary := MaskEmails(buildCardSummary(msg.Summary, msg.Title, markdown))
+
+	elements := make([]map[string]any, 0, 3)
+	elements = append(elements, map[string]any{
+		"tag":     "markdown",
+		"content": markdown,
+	})
+
+	if len(msg.ToolSteps) > 0 {
+		var tb strings.Builder
+		for _, step := range msg.ToolSteps {
+			tb.WriteString("- ")
+			tb.WriteString(MaskEmails(step))
+			tb.WriteByte('\n')
+		}
+		toolBody := strings.TrimSpace(tb.String())
+		if len(msg.ToolSteps) >= 3 {
+			elements = append(elements, map[string]any{
+				"tag":      "collapsible_panel",
+				"expanded": false,
+				"header": map[string]any{
+					"title": map[string]any{
+						"tag":     "plain_text",
+						"content": fmt.Sprintf("🔧 工具调用（%d 步）", len(msg.ToolSteps)),
+					},
+				},
+				"elements": []map[string]any{
+					{"tag": "markdown", "content": toolBody},
+				},
+			})
+		} else {
+			elements = append(elements, map[string]any{
+				"tag":     "markdown",
+				"content": toolBody,
+			})
+		}
+	}
+
+	if strings.TrimSpace(msg.StopRunKey) != "" {
+		elements = append(elements, map[string]any{
+			"tag":  "button",
+			"type": "danger",
+			"size": "small",
+			"text": map[string]any{"tag": "plain_text", "content": "⏹ 停止"},
+			"value": map[string]any{
+				"bridge_action": "stop_turn",
+				"run_key":       strings.TrimSpace(msg.StopRunKey),
+			},
+		})
+	}
+
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{
 			"wide_screen_mode": true,
 			"update_multi":     true,
-		},
-		"body": map[string]any{
-			"elements": []map[string]any{
-				{
-					"tag":     "markdown",
-					"content": markdown,
-				},
+			"streaming_mode":   msg.Streaming,
+			"summary": map[string]any{
+				"content": summary,
 			},
 		},
+		"body": map[string]any{
+			"elements": elements,
+		},
 	}
-	if title != "" {
+	if msg.Title != "" {
 		card["header"] = map[string]any{
 			"title": map[string]any{
 				"tag":     "plain_text",
-				"content": title,
+				"content": MaskEmails(msg.Title),
 			},
 			"template": template,
 		}

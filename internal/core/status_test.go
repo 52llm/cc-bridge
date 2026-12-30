@@ -92,47 +92,6 @@ func TestIPCStatusReportsActiveRunsAndAuth(t *testing.T) {
 	}
 }
 
-func TestModelCommandRejectsAccessModeNames(t *testing.T) {
-	tmp := t.TempDir()
-	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	defer st.Close()
-
-	fp := &fakePlatform{}
-	eng := &Engine{
-		cfg: &config.Config{
-			Bridge: config.BridgeConfig{
-				DataDir:          tmp,
-				BotTitle:         "bot",
-				DefaultAgent:     "codex",
-				DefaultWorkspace: "main",
-			},
-			Workspaces: map[string]config.WorkspaceConfig{
-				"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "full"},
-			},
-		},
-		store:       st,
-		platform:    fp,
-		activeTurns: make(map[string]*activeRun),
-	}
-
-	target := types.Target{Platform: "feishu", ChatID: "oc_1"}
-	eng.handleSlashCommand(types.InboundMsg{Text: "/model full"}, "feishu:oc_1", target, true)
-
-	if len(fp.sent) != 1 || !strings.Contains(fp.sent[0].Markdown, "/mode full") {
-		t.Fatalf("expected /mode hint reply, got %+v", fp.sent)
-	}
-	sess, err := st.GetActiveSession("feishu:oc_1", "main")
-	if err != nil {
-		t.Fatalf("get session: %v", err)
-	}
-	if sess != nil && sess.Model == "full" {
-		t.Fatalf("expected model NOT to be set to 'full', got %+v", sess)
-	}
-}
-
 func TestIPCSendRawCardAndQuoteLookup(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
@@ -192,7 +151,7 @@ func TestIPCSendRawCardAndQuoteLookup(t *testing.T) {
 	}
 }
 
-func TestSessionFollowsWorkspaceConfigModeAndModelUntilOverridden(t *testing.T) {
+func TestStatusReflectsWorkspaceConfigAndPromptStaysObjective(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
 	if err != nil {
@@ -209,9 +168,8 @@ func TestSessionFollowsWorkspaceConfigModeAndModelUntilOverridden(t *testing.T) 
 			DefaultWorkspace:  "main",
 			MaxConcurrentRuns: 2,
 		},
-		Codex: config.CodexConfig{Model: "codex-default"},
 		Workspaces: map[string]config.WorkspaceConfig{
-			"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "ws", Model: "model-v1"},
+			"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "full", Model: "model-v2"},
 		},
 	}
 	eng := &Engine{
@@ -221,52 +179,21 @@ func TestSessionFollowsWorkspaceConfigModeAndModelUntilOverridden(t *testing.T) 
 		activeTurns: make(map[string]*activeRun),
 	}
 
-	ws := cfg.Workspaces["main"]
-	sess, err := eng.ensureActiveSession("feishu:oc_1", ws)
-	if err != nil {
-		t.Fatalf("ensureActiveSession: %v", err)
-	}
-	if sess.Mode != "" || sess.Model != "" {
-		t.Fatalf("new session should leave mode/model empty to inherit config, got mode=%q model=%q", sess.Mode, sess.Model)
-	}
-	if m, isDef := eng.effectiveSessionMode(sess, ws); m != types.ModeWorkspace || !isDef {
-		t.Fatalf("expected inherited ws mode, got %q (default=%v)", m, isDef)
-	}
-	if mdl, isDef := eng.effectiveSessionModel(sess, ws); mdl != "model-v1" || !isDef {
-		t.Fatalf("expected inherited model-v1, got %q (default=%v)", mdl, isDef)
-	}
-
-	// Simulate updating cc-bridge.toml (mode=full, model=model-v2) and restarting:
-	// the existing session must automatically pick up the new config defaults.
-	cfg.Workspaces["main"] = config.WorkspaceConfig{Name: "main", Path: tmp, Agent: "codex", Mode: "full", Model: "model-v2"}
-	ws = cfg.Workspaces["main"]
-	if m, isDef := eng.effectiveSessionMode(sess, ws); m != types.ModeFull || !isDef {
-		t.Fatalf("expected updated config mode full, got %q (default=%v)", m, isDef)
-	}
-	if mdl, isDef := eng.effectiveSessionModel(sess, ws); mdl != "model-v2" || !isDef {
-		t.Fatalf("expected updated config model model-v2, got %q (default=%v)", mdl, isDef)
-	}
-
-	// Explicit /mode ro overrides config; /mode default returns to inheriting config.
 	target := types.Target{Platform: "feishu", ChatID: "oc_1"}
-	eng.handleSlashCommand(types.InboundMsg{Text: "/mode ro"}, "feishu:oc_1", target, true)
-	sess, _ = st.GetActiveSession("feishu:oc_1", "main")
-	if m, isDef := eng.effectiveSessionMode(sess, ws); m != types.ModeReadOnly || isDef {
-		t.Fatalf("expected explicit override ro, got %q (default=%v)", m, isDef)
-	}
-
-	eng.handleSlashCommand(types.InboundMsg{Text: "/mode default"}, "feishu:oc_1", target, true)
-	sess, _ = st.GetActiveSession("feishu:oc_1", "main")
-	if sess.Mode != "" {
-		t.Fatalf("expected /mode default to clear stored override, got %q", sess.Mode)
-	}
-	if m, isDef := eng.effectiveSessionMode(sess, ws); m != types.ModeFull || !isDef {
-		t.Fatalf("expected inherited full after /mode default, got %q (default=%v)", m, isDef)
-	}
-
 	eng.handleSlashCommand(types.InboundMsg{Text: "/status"}, "feishu:oc_1", target, true)
+	if len(fp.sent) == 0 {
+		t.Fatalf("expected /status reply")
+	}
 	lastMsg := fp.sent[len(fp.sent)-1].Markdown
-	if !strings.Contains(lastMsg, "full (默认)") || !strings.Contains(lastMsg, "model-v2 (默认)") {
-		t.Fatalf("expected /status to display inherited defaults, got %q", lastMsg)
+	if !strings.Contains(lastMsg, "`full`") || !strings.Contains(lastMsg, "`model-v2`") {
+		t.Fatalf("expected /status to display workspace config defaults, got %q", lastMsg)
+	}
+
+	prompt := eng.buildUserPrompt(
+		types.InboundMsg{Platform: "feishu", SenderID: "ou_1", ChatID: "oc_1", ChatType: "p2p", MessageID: "om_1", Text: "hello"},
+		"feishu:oc_1", cfg.Workspaces["main"], "", nil,
+	)
+	if !strings.Contains(prompt, "[IM Context]") || strings.Contains(prompt, "[Bridge 能力提示]") {
+		t.Fatalf("expected objective prompt header without implicit capability prose, got %q", prompt)
 	}
 }

@@ -8,21 +8,20 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/52llm/cc-bridge/internal/config"
 	"github.com/52llm/cc-bridge/internal/core"
-	"github.com/52llm/cc-bridge/internal/harness"
 	"github.com/52llm/cc-bridge/internal/im"
+	"github.com/52llm/cc-bridge/internal/service"
 	"github.com/52llm/cc-bridge/internal/store"
 )
 
@@ -44,10 +43,8 @@ func main() {
 		err = runCron(args)
 	case "status":
 		err = runStatus(args)
-	case "turns":
-		err = runTurns(args)
-	case "doctor":
-		err = runDoctor(args)
+	case "service":
+		err = runService(args)
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -63,19 +60,19 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`cc-bridge - Minimal IM-to-Harness Bridge (Codex app-server / Claude Code)
+	fmt.Print(`cc-bridge - Minimal IM-to-Harness Bridge + Cron (Codex app-server / Claude Code)
 
 Usage:
   cc-bridge daemon --config <config.toml>
   cc-bridge send [--session <im_key>] [--title <t>] [--text <md>] [--template <color>] [--card-file <json>] [--summary <text>] [--image <path>] [--file <path>] [--json]
   cc-bridge cron <list|add|del|pause|resume|run> [flags]
   cc-bridge status [--config <config.toml>] [--sock <path>] [--json]
-  cc-bridge turns [--config <config.toml>] [--db <path>] [--ws <name>] [--session <id>] [--trigger im|cron] [--status ok|error|aborted] [--since 7d|24h|YYYY-MM-DD] [--limit 20] [--json]
-  cc-bridge doctor --config <config.toml> [--sync-skills] [--check-ws]
+  cc-bridge service <install|uninstall|start|stop|restart|status> [--name <id>] [--config <config.toml>]
 `)
 }
 
 func runDaemon(args []string) error {
+	core.InitLogger()
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	cfgPath := fs.String("config", defaultConfigPath(), "path to config.toml")
 	if err := fs.Parse(args); err != nil {
@@ -113,15 +110,18 @@ func runDaemon(args []string) error {
 	go func() {
 		select {
 		case sig := <-sigCh:
-			log.Printf("[daemon] received signal %v, initiating graceful shutdown...", sig)
+			slog.Info("daemon received signal, initiating graceful shutdown", "signal", sig.String())
 			close(shuttingDown)
 			cancel()
 		case <-ctx.Done():
 		}
 	}()
 
-	log.Printf("[daemon] starting bridge data_dir=%s default_ws=%s default_agent=%s",
-		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent)
+	slog.Info("daemon starting bridge",
+		"data_dir", cfg.Bridge.DataDir,
+		"default_ws", cfg.Bridge.DefaultWorkspace,
+		"default_agent", cfg.Bridge.DefaultAgent,
+		"steer_mode", cfg.Bridge.EffectiveSteerMode())
 	err = eng.Start(ctx)
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -271,30 +271,48 @@ func runCron(args []string) error {
 		sock := fs.String("sock", sockDefault, "unix socket path")
 		name := fs.String("name", "", "job name")
 		expr := fs.String("expr", "", "5-field cron expression (semicolon-separated for multiple schedules)")
+		at := fs.String("at", "", "one-shot target time (e.g. 18:30, 2026-12-30 18:30, 2h, RFC3339)")
+		in := fs.String("in", "", "alias for --at relative duration (e.g. 30m, 2h)")
+		kind := fs.String("kind", "", "job kind: agent (default) | remind | exec")
 		tz := fs.String("tz", "Asia/Shanghai", "timezone")
 		ws := fs.String("ws", os.Getenv("CC_BRIDGE_WORKSPACE"), "workspace name")
 		agent := fs.String("agent", "", "codex | claude")
-		prompt := fs.String("prompt", "", "prompt to execute")
+		prompt := fs.String("prompt", "", "AI prompt (kind=agent) or reminder text (kind=remind)")
+		command := fs.String("cmd", "", "shell command to run in workspace (kind=exec, admin only)")
+		sessMode := fs.String("session-mode", "", "agent session mode: stateless (default) | job")
 		session := fs.String("session", os.Getenv("CC_BRIDGE_SESSION_KEY"), "target IM session key")
-		once := fs.Bool("once", false, "run once then auto-disable (alias for --max-runs 1)")
+		once := fs.Bool("once", false, "run once then auto-disable (alias for --max-runs 1 on cron schedule)")
 		maxRuns := fs.Int("max-runs", 0, "auto-disable after N runs (0 = unlimited)")
 		expiresAt := fs.String("expires-at", "", "auto-disable after time/duration (e.g. 2h, 3d, 2026-12-30 18:00, RFC3339)")
 		_ = fs.Parse(rest)
 		resolvedMax := *maxRuns
-		if *once && resolvedMax == 0 {
+		if *once && resolvedMax == 0 && *at == "" && *in == "" {
 			resolvedMax = 1
 		}
+		runAt := strings.TrimSpace(*at)
+		if runAt == "" {
+			runAt = strings.TrimSpace(*in)
+		}
+		schedType := ""
+		if runAt != "" {
+			schedType = "once"
+		}
 		body, err := ipcRequest(*sock, http.MethodPost, "/v1/cron/add", core.IPCCronAddReq{
-			Name:        *name,
-			Expr:        *expr,
-			Timezone:    *tz,
-			Workspace:   *ws,
-			Agent:       *agent,
-			OwnerID:     os.Getenv("CC_BRIDGE_SENDER_ID"),
-			Prompt:      *prompt,
-			TargetIMKey: *session,
-			MaxRuns:     resolvedMax,
-			ExpiresAt:   *expiresAt,
+			Name:         *name,
+			ScheduleType: schedType,
+			Expr:         *expr,
+			RunAt:        runAt,
+			Timezone:     *tz,
+			Kind:         *kind,
+			Workspace:    *ws,
+			Agent:        *agent,
+			OwnerID:      os.Getenv("CC_BRIDGE_SENDER_ID"),
+			Prompt:       *prompt,
+			Command:      *command,
+			SessionMode:  *sessMode,
+			TargetIMKey:  *session,
+			MaxRuns:      resolvedMax,
+			ExpiresAt:    *expiresAt,
 		})
 		if err != nil {
 			return err
@@ -355,247 +373,68 @@ func runCron(args []string) error {
 	}
 }
 
-func runTurns(args []string) error {
-	fs := flag.NewFlagSet("turns", flag.ExitOnError)
-	cfgPath := fs.String("config", os.Getenv("CC_BRIDGE_CONFIG"), "path to config.toml")
-	dbPath := fs.String("db", "", "direct path to cc-bridge.db (overrides --config)")
-	ws := fs.String("ws", "", "filter by workspace")
-	sessionID := fs.String("session", "", "filter by session_id")
-	trigger := fs.String("trigger", "", "filter by trigger (im | cron)")
-	status := fs.String("status", "", "filter by status (ok | silent | error | aborted)")
-	sinceRaw := fs.String("since", "", "filter turns since duration or date (e.g. 7d, 24h, 2026-12-20)")
-	limit := fs.Int("limit", 20, "max rows to return")
-	asJSON := fs.Bool("json", false, "output raw JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
+func runService(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("service subcommand required: install | uninstall | start | stop | restart | status")
 	}
-
-	resolvedDB := strings.TrimSpace(*dbPath)
-	if resolvedDB == "" {
-		cp := strings.TrimSpace(*cfgPath)
-		if cp == "" {
-			cp = "config.toml"
-		}
-		cfg, err := config.Load(cp)
-		if err != nil {
-			return fmt.Errorf("load config %s (or pass --db): %w", cp, err)
-		}
-		resolvedDB = cfg.DBPath()
-	}
-
-	sinceTime, err := parseSinceArg(*sinceRaw)
-	if err != nil {
-		return err
-	}
-
-	st, err := store.OpenReadOnly(resolvedDB)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
-	turns, err := st.QueryTurns(store.TurnFilter{
-		Workspace: *ws,
-		SessionID: *sessionID,
-		Trigger:   *trigger,
-		Status:    *status,
-		Since:     sinceTime,
-		Limit:     *limit,
-	})
-	if err != nil {
-		return err
-	}
-
-	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(turns)
-	}
-
-	if len(turns) == 0 {
-		fmt.Println("(0 turns)")
-		return nil
-	}
-	for _, t := range turns {
-		var toolNames []string
-		for _, tc := range t.ToolCalls {
-			toolNames = append(toolNames, tc.Name)
-		}
-		toolsStr := "-"
-		if len(toolNames) > 0 {
-			if len(toolNames) > 6 {
-				toolsStr = fmt.Sprintf("%s (+%d)", strings.Join(toolNames[:6], ","), len(toolNames)-6)
-			} else {
-				toolsStr = strings.Join(toolNames, ",")
-			}
-		}
-		preview := strings.ReplaceAll(strings.TrimSpace(t.UserText), "\n", " ")
-		runes := []rune(preview)
-		if len(runes) > 80 {
-			preview = string(runes[:80]) + "…"
-		}
-		fmt.Printf("#%d %s [%s/%s] ws=%s agent=%s %.1fs in=%d(cached=%d)/out=%d tools=%s\n",
-			t.ID, t.CreatedAt.Local().Format("2006-01-02 15:04:05"),
-			t.Trigger, t.Status, t.Workspace, t.Agent,
-			float64(t.DurationMs)/1000.0,
-			t.InputTokens, t.CachedTokens, t.OutputTokens, toolsStr,
-		)
-		if preview != "" {
-			fmt.Printf("   Q: %s\n", preview)
-		}
-		if t.ErrorText != "" {
-			fmt.Printf("   ERR: %s\n", t.ErrorText)
-		}
-	}
-	return nil
-}
-
-func parseSinceArg(raw string) (time.Time, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return time.Time{}, nil
-	}
-	if strings.HasSuffix(s, "d") {
-		days, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
-		if err != nil || days <= 0 {
-			return time.Time{}, fmt.Errorf("invalid --since value %q", raw)
-		}
-		return time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour), nil
-	}
-	if d, err := time.ParseDuration(s); err == nil && d > 0 {
-		return time.Now().UTC().Add(-d), nil
-	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t.UTC(), nil
-	}
-	if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
-		return t.UTC(), nil
-	}
-	return time.Time{}, fmt.Errorf("invalid --since value %q (use e.g. 7d, 24h, 2026-12-20, or RFC3339)", raw)
-}
-
-func runDoctor(args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	sub := args[0]
+	fs := flag.NewFlagSet("service "+sub, flag.ExitOnError)
+	name := fs.String("name", "default", "service instance name")
 	cfgPath := fs.String("config", defaultConfigPath(), "path to config.toml")
-	syncSkills := fs.Bool("sync-skills", false, "sync global skills symlinks to ~/.codex/skills and ~/.claude/skills")
-	checkWS := fs.Bool("check-ws", true, "inspect workspace AGENTS.md / CLAUDE.md / skills alignment")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("[OK] config loaded: %s\n", *cfgPath)
-	fmt.Printf("     data_dir=%s default_ws=%s default_agent=%s workspaces=%d admin_users=%d\n",
-		cfg.Bridge.DataDir, cfg.Bridge.DefaultWorkspace, cfg.Bridge.DefaultAgent, len(cfg.Workspaces), len(cfg.IM.Feishu.AdminUsers))
-
-	if p, err := harness.CheckBinary(cfg.Codex.Bin); err == nil {
-		fmt.Printf("[OK] codex binary: %s\n", p)
-	} else {
-		fmt.Printf("[WARN] codex binary not found (%s): %v\n", cfg.Codex.Bin, err)
-	}
-	codexHome := cfg.Codex.CodexHome
-	if codexHome == "" {
-		if v := os.Getenv("CODEX_HOME"); v != "" {
-			codexHome = v
-		} else {
-			codexHome = config.ExpandPath("~/.codex")
-		}
-	}
-	fmt.Printf("[CFG] codex home: %s\n", codexHome)
-	checkExists("config.toml", filepath.Join(codexHome, "config.toml"))
-	checkExists("auth.json", filepath.Join(codexHome, "auth.json"))
-
-	if p, err := harness.CheckBinary(cfg.Claude.Bin); err == nil {
-		fmt.Printf("[OK] claude binary: %s\n", p)
-	} else {
-		fmt.Printf("[INFO] claude binary not found (%s, optional backup)\n", cfg.Claude.Bin)
-	}
-	claudeDir := cfg.Claude.ConfigDir
-	if claudeDir == "" {
-		if v := os.Getenv("CLAUDE_CONFIG_DIR"); v != "" {
-			claudeDir = v
-		} else {
-			claudeDir = config.ExpandPath("~/.claude")
-		}
-	}
-	fmt.Printf("[CFG] claude dir: %s\n", claudeDir)
-	checkExists("settings.json", filepath.Join(claudeDir, "settings.json"))
-
-	if *checkWS {
-		for name, ws := range cfg.Workspaces {
-			agentsMD := filepath.Join(ws.Path, "AGENTS.md")
-			claudeMD := filepath.Join(ws.Path, "CLAUDE.md")
-			agentsSkills := filepath.Join(ws.Path, ".agents", "skills")
-			claudeSkills := filepath.Join(ws.Path, ".claude", "skills")
-			fmt.Printf("[WS] %s (%s)\n", name, ws.Path)
-			checkExists("AGENTS.md", agentsMD)
-			checkExists("CLAUDE.md", claudeMD)
-			checkExists(".agents/skills", agentsSkills)
-			checkExists(".claude/skills", claudeSkills)
-		}
-	}
-
-	if *syncSkills {
-		if err := syncGlobalSkills(cfg.Bridge.GlobalSkillsDir); err != nil {
+	switch sub {
+	case "install":
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func checkExists(label, path string) {
-	if _, err := os.Lstat(path); err == nil {
-		fmt.Printf("     [OK]   %s\n", label)
-	} else {
-		fmt.Printf("     [MISS] %s (%s)\n", label, path)
-	}
-}
-
-func syncGlobalSkills(srcDir string) error {
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			fmt.Printf("[INFO] global skills dir does not exist yet: %s\n", srcDir)
-			return nil
-		}
-		return err
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	targets := []string{
-		filepath.Join(home, ".codex", "skills"),
-		filepath.Join(home, ".claude", "skills"),
-	}
-	for _, tdir := range targets {
-		if err := os.MkdirAll(tdir, 0o755); err != nil {
+		unitPath, err := service.Install(service.Options{
+			Name:       *name,
+			ConfigPath: *cfgPath,
+			LogDir:     filepath.Join(cfg.Bridge.DataDir, "logs"),
+		})
+		if err != nil {
 			return err
 		}
-		for _, ent := range entries {
-			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
-				continue
-			}
-			src := filepath.Join(srcDir, ent.Name())
-			dst := filepath.Join(tdir, ent.Name())
-			if fi, err := os.Lstat(dst); err == nil {
-				if fi.Mode()&os.ModeSymlink != 0 {
-					_ = os.Remove(dst)
-				} else {
-					fmt.Printf("[WARN] skipping non-symlink existing dir: %s\n", dst)
-					continue
-				}
-			}
-			if err := os.Symlink(src, dst); err != nil {
-				return fmt.Errorf("symlink %s -> %s: %w", dst, src, err)
-			}
-			fmt.Printf("[SYNC] %s -> %s\n", dst, src)
+		fmt.Printf("installed service unit: %s\n", unitPath)
+		return nil
+	case "uninstall":
+		if err := service.Uninstall(*name); err != nil {
+			return err
 		}
+		fmt.Println("uninstalled")
+		return nil
+	case "start":
+		if err := service.Start(*name); err != nil {
+			return err
+		}
+		fmt.Println("started")
+		return nil
+	case "stop":
+		if err := service.Stop(*name); err != nil {
+			return err
+		}
+		fmt.Println("stopped")
+		return nil
+	case "restart":
+		if err := service.Restart(*name); err != nil {
+			return err
+		}
+		fmt.Println("restarted")
+		return nil
+	case "status":
+		out, err := service.Status(*name)
+		if err != nil {
+			return err
+		}
+		fmt.Println(out)
+		return nil
+	default:
+		return fmt.Errorf("unknown service subcommand: %s", sub)
 	}
-	return nil
 }
 
 func ipcRequest(sockPath, method, path string, payload any) ([]byte, error) {

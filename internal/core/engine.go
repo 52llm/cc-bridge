@@ -6,16 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/52llm/cc-bridge/internal/config"
-	"github.com/52llm/cc-bridge/internal/cron"
 	"github.com/52llm/cc-bridge/internal/harness"
 	"github.com/52llm/cc-bridge/internal/im"
 	"github.com/52llm/cc-bridge/internal/store"
@@ -27,8 +27,10 @@ type Engine struct {
 	store     *store.Store
 	platform  im.Platform
 	runners   map[string]harness.Runner
-	scheduler *cron.Scheduler
+	cron      *cronBridge
 	ipc       *IPCServer
+	mcp       *MCPServer
+	approvals *approvalBroker
 
 	sem chan struct{}
 
@@ -36,7 +38,7 @@ type Engine struct {
 	sessLocks map[string]*sync.Mutex
 
 	activeMu    sync.Mutex
-	activeTurns map[string]*activeRun // lockKey -> activeRun
+	activeTurns map[string]*activeRun // runKey -> activeRun
 
 	wg        sync.WaitGroup
 	stopOnce  sync.Once
@@ -63,14 +65,35 @@ type EngineStatus struct {
 }
 
 type activeRun struct {
-	senderID  string
-	isAdmin   bool
-	imKey     string
-	workspace string
-	agent     string
-	handle    *harness.TurnHandle
-	cancel    context.CancelFunc
-	startedAt time.Time
+	senderID     string
+	isAdmin      bool
+	imKey        string
+	workspace    string
+	agent        string
+	triggerMsgID string
+	cardMsgID    atomic.Value // stores string
+	handle       *harness.TurnHandle
+	cancel       context.CancelFunc
+	startedAt    time.Time
+}
+
+func (r *activeRun) setCardMsgID(id string) {
+	if id != "" {
+		r.cardMsgID.Store(id)
+	}
+}
+
+func (r *activeRun) matchesQuoted(parentID string) bool {
+	if parentID == "" {
+		return false
+	}
+	if r.triggerMsgID != "" && parentID == r.triggerMsgID {
+		return true
+	}
+	if v, ok := r.cardMsgID.Load().(string); ok && v != "" && parentID == v {
+		return true
+	}
+	return false
 }
 
 func NewEngine(cfg *config.Config, st *store.Store, platform im.Platform) (*Engine, error) {
@@ -86,18 +109,30 @@ func NewEngine(cfg *config.Config, st *store.Store, platform im.Platform) (*Engi
 		startedAt:   time.Now(),
 	}
 
+	e.initCron()
+
 	ipcSrv, err := NewIPCServer(cfg.SocketPath(), e)
 	if err != nil {
 		return nil, err
 	}
 	e.ipc = ipcSrv
+	e.approvals = newApprovalBroker(platform)
+	if cfg.Bridge.MCPBridgeEnabled() {
+		e.mcp = NewMCPServer(e)
+	}
 
 	baseEnv := map[string]string{
 		"CC_BRIDGE_SOCK": cfg.SocketPath(),
 	}
 	e.runners["codex"] = harness.NewCodexRunner(cfg.Codex, cfg.Bridge.DataDir, baseEnv)
 	e.runners["claude"] = harness.NewClaudeRunner(cfg.Claude, baseEnv)
-	e.scheduler = cron.NewScheduler(st, e.runCronJob)
+	for name, acpCfg := range cfg.ACP {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key != "" && len(acpCfg.Command) > 0 {
+			acpCfg.Name = key
+			e.runners[key] = harness.NewACPRunner(acpCfg, baseEnv)
+		}
+	}
 
 	if rec, ok := platform.(im.SentRecorder); ok && st != nil {
 		rec.SetOnSent(func(msgID string, target types.Target, msg types.OutboundMsg) {
@@ -141,7 +176,16 @@ func (e *Engine) Start(ctx context.Context) error {
 	if err := e.ipc.Start(); err != nil {
 		return err
 	}
-	if err := e.scheduler.Start(); err != nil {
+	if e.mcp != nil {
+		if err := e.mcp.Start(); err != nil {
+			_ = e.ipc.Stop(context.Background())
+			return err
+		}
+	}
+	if err := e.startCron(); err != nil {
+		if e.mcp != nil {
+			_ = e.mcp.Stop(context.Background())
+		}
 		_ = e.ipc.Stop(context.Background())
 		return err
 	}
@@ -152,8 +196,8 @@ func (e *Engine) Shutdown(ctx context.Context) {
 	e.stopOnce.Do(func() {
 		close(e.stopCh)
 	})
-	log.Printf("[engine] shutting down: stopping scheduler and draining in-flight turns...")
-	e.scheduler.Stop()
+	slog.Info("engine shutting down: stopping background triggers and draining in-flight turns")
+	e.stopCron()
 
 	done := make(chan struct{})
 	go func() {
@@ -162,12 +206,15 @@ func (e *Engine) Shutdown(ctx context.Context) {
 	}()
 	select {
 	case <-done:
-		log.Printf("[engine] all in-flight turns drained cleanly")
+		slog.Info("engine all in-flight turns drained cleanly")
 	case <-ctx.Done():
-		log.Printf("[engine] shutdown deadline reached; interrupting remaining turns")
+		slog.Warn("engine shutdown deadline reached; interrupting remaining turns")
 		e.interruptAll()
 	}
 
+	if e.mcp != nil {
+		_ = e.mcp.Stop(context.Background())
+	}
 	_ = e.ipc.Stop(context.Background())
 	for _, r := range e.runners {
 		_ = r.Close()
@@ -290,15 +337,7 @@ func parseIMKeyToTarget(imKey string) types.Target {
 	return t
 }
 
-func (e *Engine) resolveWorkspace(imKey string, isAdmin bool) config.WorkspaceConfig {
-	if isAdmin {
-		wsName, found, err := e.store.GetChatWorkspace(imKey)
-		if err == nil && found {
-			if ws, ok := e.cfg.Workspaces[wsName]; ok {
-				return ws
-			}
-		}
-	}
+func (e *Engine) defaultWorkspace() config.WorkspaceConfig {
 	return e.cfg.Workspaces[e.cfg.Bridge.DefaultWorkspace]
 }
 
@@ -307,7 +346,7 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 		return
 	}
 	if !e.cfg.IsUserAllowed(msg.SenderID) {
-		log.Printf("[engine] ignoring unauthorized sender=%s chat=%s", msg.SenderID, msg.ChatID)
+		slog.Warn("engine ignoring unauthorized sender", "sender", msg.SenderID, "chat", msg.ChatID)
 		return
 	}
 	isAdmin := e.cfg.IsBridgeAdmin(msg.SenderID)
@@ -324,8 +363,9 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 		ReplyToID: msg.MessageID,
 	}
 
-	log.Printf("[engine] inbound msg_id=%s chat=%s(%s) sender=%s admin=%v text=%q",
-		msg.MessageID, msg.ChatID, msg.ChatType, msg.SenderID, isAdmin, truncate(msg.Text, 80))
+	slog.Info("engine inbound message",
+		"msg_id", msg.MessageID, "chat", msg.ChatID, "chat_type", msg.ChatType,
+		"sender", msg.SenderID, "admin", isAdmin, "text", truncate(msg.Text, 80))
 
 	_ = e.platform.Ack(context.Background(), msg.MessageID)
 
@@ -334,36 +374,33 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 		return
 	}
 
-	var proactiveNote string
-	if msg.ParentID != "" {
-		if pctx, ok := e.scheduler.LookupProactive(msg.ParentID); ok {
-			proactiveNote = fmt.Sprintf("[引用定时推送: %s (工作区=%s)]\n%s", pctx.JobName, pctx.Workspace, truncate(pctx.Summary, 1500))
-			if isAdmin && pctx.Workspace != "" {
-				if _, exists := e.cfg.Workspaces[pctx.Workspace]; exists {
-					_ = e.store.SetChatWorkspace(imKey, pctx.Workspace)
-				}
-			}
-		}
-	}
-
-	ws := e.resolveWorkspace(imKey, isAdmin)
+	ws := e.defaultWorkspace()
 	lockKey := fmt.Sprintf("%s|%s", imKey, ws.Name)
 
-	// Allow live steering only when the same sender sends a follow-up to their own in-flight turn.
-	if e.cfg.Bridge.SteerOnBusy && len(msg.Attachments) == 0 {
+	// Steer policy:
+	// - "quote" (default): steer only when the same sender explicitly replies to the running message/card
+	// - "always": steer any text-only follow-up from the same sender
+	// - "off": never steer; always queue
+	steerMode := e.cfg.Bridge.EffectiveSteerMode()
+	if steerMode != "off" && len(msg.Attachments) == 0 {
 		e.activeMu.Lock()
 		running := e.activeTurns[lockKey]
 		e.activeMu.Unlock()
 		if running != nil && running.handle != nil && running.senderID == msg.SenderID {
-			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := running.handle.Steer(sctx, msg.Text)
-			cancel()
-			if err == nil {
-				e.replySimple(target, "已注入运行中任务", "↩ 已将你的补充说明直接注入当前执行中的 `"+running.agent+"` 会话。", "wathet")
-				return
-			}
-			if !errors.Is(err, harness.ErrSteerNotSupported) {
-				log.Printf("[engine] steer failed (falling back to queue): %v", err)
+			runner := e.runners[running.agent]
+			canSteer := runner == nil || runner.Capabilities().Steer
+			shouldSteer := steerMode == "always" || (steerMode == "quote" && running.matchesQuoted(msg.ParentID))
+			if canSteer && shouldSteer {
+				sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := running.handle.Steer(sctx, msg.Text)
+				cancel()
+				if err == nil {
+					e.replySimple(target, "已注入运行中任务", "↩ 已将你的补充说明直接注入当前执行中的 `"+running.agent+"` 会话。", "wathet")
+					return
+				}
+				if !errors.Is(err, harness.ErrSteerNotSupported) {
+					slog.Warn("engine steer failed, falling back to queue", "err", RedactSecret(err.Error()))
+				}
 			}
 		}
 	}
@@ -387,7 +424,7 @@ func (e *Engine) HandleMessage(msg types.InboundMsg) {
 	}
 	defer func() { <-e.sem }()
 
-	e.executeUserTurn(msg, imKey, target, isAdmin, ws, lockKey, proactiveNote)
+	e.executeUserTurn(msg, imKey, target, isAdmin, ws, lockKey)
 }
 
 func (e *Engine) executeUserTurn(
@@ -397,7 +434,6 @@ func (e *Engine) executeUserTurn(
 	isAdmin bool,
 	ws config.WorkspaceConfig,
 	lockKey string,
-	proactiveNote string,
 ) {
 	sess, err := e.ensureActiveSession(imKey, ws)
 	if err != nil {
@@ -412,7 +448,7 @@ func (e *Engine) executeUserTurn(
 		for _, att := range msg.Attachments {
 			p, derr := e.platform.Download(context.Background(), msg.MessageID, att, mediaDir)
 			if derr != nil {
-				log.Printf("[engine] download attachment %s failed: %v", att.Key, derr)
+				slog.Warn("engine download attachment failed", "key", att.Key, "err", RedactSecret(derr.Error()))
 				continue
 			}
 			if att.IsImage {
@@ -424,26 +460,11 @@ func (e *Engine) executeUserTurn(
 	}
 
 	var quotedText string
-	if proactiveNote == "" && msg.ParentID != "" {
+	if msg.ParentID != "" {
 		quotedText = e.resolveQuotedText(context.Background(), msg.ParentID)
 	}
 
-	isFreshSession := sess.ExternalSID == ""
-	prompt := e.buildUserPrompt(msg, imKey, ws, isFreshSession, proactiveNote, quotedText, files)
-
-	if delta, err := e.store.RecentForeignTurnsAfterSession(sess.ID, imKey, ws.Name, 5); err == nil && len(delta) > 0 {
-		hasOtherAgent := false
-		for _, t := range delta {
-			if t.Agent != sess.Agent {
-				hasOtherAgent = true
-				break
-			}
-		}
-		if hasOtherAgent {
-			prompt = formatCrossEngineContext(delta) + "\n\n" + prompt
-		}
-	}
-
+	prompt := e.buildUserPrompt(msg, imKey, ws, quotedText, files)
 	turnEnv := map[string]string{
 		"CC_BRIDGE_SOCK":        e.cfg.SocketPath(),
 		"CC_BRIDGE_TOKEN":       e.ipc.TokenFor(isAdmin),
@@ -455,18 +476,46 @@ func (e *Engine) executeUserTurn(
 		"CC_BRIDGE_WORKSPACE":   ws.Name,
 	}
 
-	res := e.runWithFallback(sess, msg.SenderID, isAdmin, imKey, target, ws, lockKey, prompt, images, turnEnv)
+	res := e.runWithFallback(sess, msg.SenderID, msg.MessageID, isAdmin, imKey, target, ws, lockKey, prompt, images, turnEnv)
 	if res.Err == nil && res.SessionID != "" && res.SessionID != sess.ExternalSID {
 		_ = e.store.UpdateSessionExternalSID(sess.ID, res.SessionID)
 	}
-	_ = e.store.AppendTurnRecord(buildTurnRecord(sess.ID, imKey, ws.Name, sess.Agent, msg.SenderID, "im", msg.Text, res))
+	logTurnOutcome("im", imKey, ws.Name, sess.Agent, msg.SenderID, res)
+}
+
+func logTurnOutcome(trigger, imKey, workspace, agent, senderID string, res StreamResult) {
+	status := "ok"
+	var errText string
 	if res.Err != nil {
-		log.Printf("[engine] turn failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.Err)
+		errText = RedactSecret(res.Err.Error())
+		if errors.Is(res.Err, context.Canceled) || strings.Contains(errText, "已中断") {
+			status = "aborted"
+		} else {
+			status = "error"
+		}
+	} else if res.DeliveryErr != nil {
+		status = "delivery_error"
+		errText = RedactSecret(res.DeliveryErr.Error())
+	} else if res.Suppressed {
+		status = "silent"
+	}
+	var inTok, cachedTok, outTok int64
+	if res.Usage != nil {
+		inTok = res.Usage.InputTokens
+		cachedTok = res.Usage.CachedTokens
+		outTok = res.Usage.OutputTokens
+	}
+	if errText != "" {
+		slog.Warn("engine turn finished",
+			"trigger", trigger, "status", status, "im_key", imKey, "ws", workspace,
+			"agent", agent, "sender", senderID, "dur_ms", res.Duration.Milliseconds(),
+			"err", truncate(errText, 200))
 		return
 	}
-	if res.DeliveryErr != nil {
-		log.Printf("[engine] turn delivery failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.DeliveryErr)
-	}
+	slog.Info("engine turn finished",
+		"trigger", trigger, "status", status, "im_key", imKey, "ws", workspace,
+		"agent", agent, "sender", senderID, "dur_ms", res.Duration.Milliseconds(),
+		"in_tokens", inTok, "cached_tokens", cachedTok, "out_tokens", outTok)
 }
 
 func (e *Engine) resolveQuotedText(ctx context.Context, parentID string) string {
@@ -492,53 +541,182 @@ func (e *Engine) resolveQuotedText(ctx context.Context, parentID string) string 
 	defer cancel()
 	q, err := e.platform.GetMessageText(qctx, parentID)
 	if err != nil {
-		log.Printf("[engine] fetch quoted message %s failed: %v", parentID, err)
+		slog.Warn("engine fetch quoted message failed", "parent_id", parentID, "err", RedactSecret(err.Error()))
 		return ""
 	}
 	return truncate(strings.TrimSpace(q), 2500)
 }
 
-func buildTurnRecord(sessionID, imKey, workspace, agent, senderID, trigger, userText string, res StreamResult) types.Turn {
-	status := "ok"
-	errText := ""
-	if res.Err != nil {
-		errText = res.Err.Error()
-		if errors.Is(res.Err, context.Canceled) || strings.Contains(errText, "已中断") {
-			status = "aborted"
-		} else {
-			status = "error"
+// StatelessTurnReq describes a synthetic, non-interactive turn submitted by
+// any background trigger (such as the cron plugin) to run through the unified
+// Engine execution pipeline without polluting interactive sessions.
+type StatelessTurnReq struct {
+	RunKey        string
+	Trigger       string
+	Workspace     string
+	Agent         string
+	SenderID      string
+	IsAdmin       bool
+	TargetIMKey   string
+	Title         string
+	Prompt        string
+	ContextMeta   string
+	ExternalSID   string // Optional dedicated external session ID (e.g. cron session_mode="job")
+	KeepSession   bool   // When true, do not mark the harness thread ephemeral
+	ExtraEnv      map[string]string
+	SuppressFinal func(text string) bool
+}
+
+func (e *Engine) ExecuteStateless(ctx context.Context, req StatelessTurnReq) (StreamResult, error) {
+	ws, exists := e.cfg.Workspaces[req.Workspace]
+	if !exists {
+		return StreamResult{}, fmt.Errorf("workspace %q not found", req.Workspace)
+	}
+	agentName := req.Agent
+	if agentName == "" {
+		agentName = ws.Agent
+	}
+	runner, ok := e.runners[agentName]
+	if !ok {
+		return StreamResult{}, fmt.Errorf("runner %q not found", agentName)
+	}
+
+	e.sem <- struct{}{}
+	defer func() { <-e.sem }()
+
+	target := parseIMKeyToTarget(req.TargetIMKey)
+	trigger := valueOr(req.Trigger, "stateless")
+	header := buildContextHeader(
+		valueOr(target.Platform, "feishu"),
+		req.SenderID,
+		target.ChatID,
+		trigger,
+		"",
+		req.TargetIMKey,
+		ws.Name,
+		req.ContextMeta,
+	)
+
+	env := map[string]string{
+		"CC_BRIDGE_SOCK":        e.cfg.SocketPath(),
+		"CC_BRIDGE_TOKEN":       e.ipc.TokenFor(req.IsAdmin),
+		"CC_BRIDGE_SENDER_ID":   req.SenderID,
+		"CC_BRIDGE_CHAT_ID":     target.ChatID,
+		"CC_BRIDGE_CHAT_TYPE":   trigger,
+		"CC_BRIDGE_SESSION_KEY": req.TargetIMKey,
+		"CC_BRIDGE_WORKSPACE":   ws.Name,
+	}
+	for k, v := range req.ExtraEnv {
+		env[k] = v
+	}
+
+	title := valueOr(req.Title, e.cfg.Bridge.BotTitle)
+	runKey := valueOr(req.RunKey, trigger+":"+req.TargetIMKey)
+	attempt := func(extSID string) (StreamResult, error) {
+		turnReq := harness.TurnReq{
+			Prompt:          header + "\n\n" + req.Prompt,
+			SessionID:       extSID,
+			WorkDir:         ws.Path,
+			Mode:            e.workspaceMode(ws),
+			Model:           e.workspaceModel(ws, agentName),
+			ReasoningEffort: e.agentEffort(agentName),
+			Env:             env,
+			IdleTimeout:     time.Duration(e.cfg.Bridge.IdleTimeoutSec) * time.Second,
+			MaxTimeout:      time.Duration(e.cfg.Bridge.MaxTimeoutSec) * time.Second,
+			Ephemeral:       !req.KeepSession,
 		}
-	} else if res.DeliveryErr != nil {
-		status = "error"
-		errText = "deliver response: " + res.DeliveryErr.Error()
-	} else if res.Suppressed {
-		status = "silent"
+		return e.runTurnAttempt(ctx, runner, turnReq, &activeRun{
+			senderID:  req.SenderID,
+			isAdmin:   req.IsAdmin,
+			imKey:     req.TargetIMKey,
+			workspace: ws.Name,
+			agent:     agentName,
+		}, runKey, target, title, agentName, RenderOptions{
+			Stream:         e.cfg.Bridge.StreamEnabled(),
+			ShowTools:      e.cfg.Bridge.ShowToolsEnabled(),
+			SuppressFinal:  req.SuppressFinal,
+			UpdateInterval: time.Duration(e.cfg.Bridge.CardUpdateIntervalM) * time.Millisecond,
+		})
 	}
-	rec := types.Turn{
-		SessionID:     sessionID,
-		IMKey:         imKey,
-		Workspace:     workspace,
-		Agent:         agent,
-		SenderID:      senderID,
-		Trigger:       trigger,
-		Status:        status,
-		DurationMs:    res.Duration.Milliseconds(),
-		ToolCalls:     res.ToolCalls,
-		ErrorText:     truncate(errText, 500),
-		UserText:      userText,
-		AssistantText: res.FinalText,
+
+	res, err := attempt(req.ExternalSID)
+	if err != nil && req.ExternalSID != "" && errors.Is(err, harness.ErrSessionResumeFail) {
+		slog.Warn("engine stateless job resume failed; starting fresh session", "run_key", runKey, "err", RedactSecret(err.Error()))
+		res, _ = attempt("")
 	}
-	if res.Usage != nil {
-		rec.InputTokens = res.Usage.InputTokens
-		rec.CachedTokens = res.Usage.CachedTokens
-		rec.OutputTokens = res.Usage.OutputTokens
+	logTurnOutcome(trigger, req.TargetIMKey, ws.Name, agentName, req.SenderID, res)
+	return res, nil
+}
+
+func (e *Engine) runTurnAttempt(
+	parentCtx context.Context,
+	runner harness.Runner,
+	req harness.TurnReq,
+	meta *activeRun,
+	runKey string,
+	target types.Target,
+	title string,
+	label string,
+	opts RenderOptions,
+) (StreamResult, error) {
+	ctx, cancel := context.WithCancel(parentCtx)
+	if req.MCPBridge == nil && e.mcp != nil {
+		req.MCPBridge = e.mcp.EndpointFor(meta.isAdmin, meta.imKey, meta.workspace)
 	}
-	return rec
+	if req.OnApproval == nil && e.cfg.Bridge.InteractiveApproval && req.Mode != types.ModeFull && e.approvals != nil && runner.Capabilities().Approval {
+		req.OnApproval = func(actx context.Context, areq harness.ApprovalRequest) (harness.ApprovalDecision, error) {
+			return e.approvals.Request(actx, target, meta.senderID, areq)
+		}
+	}
+	handle, err := runner.StartTurn(ctx, req)
+	if err != nil {
+		cancel()
+		return StreamResult{Err: err}, err
+	}
+
+	ar := &activeRun{
+		senderID:     meta.senderID,
+		isAdmin:      meta.isAdmin,
+		imKey:        meta.imKey,
+		workspace:    meta.workspace,
+		agent:        meta.agent,
+		triggerMsgID: meta.triggerMsgID,
+		handle:       handle,
+		cancel:       cancel,
+		startedAt:    time.Now(),
+	}
+	e.activeMu.Lock()
+	e.activeTurns[runKey] = ar
+	e.activeMu.Unlock()
+	defer func() {
+		e.activeMu.Lock()
+		if e.activeTurns[runKey] == ar {
+			delete(e.activeTurns, runKey)
+		}
+		e.activeMu.Unlock()
+		cancel()
+	}()
+
+	prevOnCard := opts.OnCardCreated
+	opts.OnCardCreated = func(msgID string) {
+		ar.setCardMsgID(msgID)
+		if prevOnCard != nil {
+			prevOnCard(msgID)
+		}
+	}
+	if opts.SuppressFinal == nil && opts.StopRunKey == "" {
+		opts.StopRunKey = runKey
+	}
+
+	renderer := NewStreamRenderer(e.platform, target, title, label, opts)
+	res := renderer.Consume(ctx, handle.Events)
+	return res, res.Err
 }
 
 func (e *Engine) runWithFallback(
 	sess *types.Session,
 	senderID string,
+	triggerMsgID string,
 	isAdmin bool,
 	imKey string,
 	target types.Target,
@@ -554,17 +732,34 @@ func (e *Engine) runWithFallback(
 		return StreamResult{Err: fmt.Errorf("unknown runner %s", sess.Agent)}
 	}
 
-	mode, _ := e.effectiveSessionMode(sess, ws)
-	model, _ := e.effectiveSessionModel(sess, ws)
-	effort := sess.Effort
-	if effort == "" && sess.Agent == "codex" {
-		effort = e.cfg.Codex.ReasoningEffort
+	mode := e.workspaceMode(ws)
+	model := e.workspaceModel(ws, sess.Agent)
+	effort := e.agentEffort(sess.Agent)
+
+	label := sess.Agent
+	if model != "" {
+		label += "/" + model
+	}
+	if effort != "" {
+		label += " (" + effort + ")"
+	}
+	renderOpts := RenderOptions{
+		Stream:         e.cfg.Bridge.StreamEnabled(),
+		ShowTools:      e.cfg.Bridge.ShowToolsEnabled(),
+		UpdateInterval: time.Duration(e.cfg.Bridge.CardUpdateIntervalM) * time.Millisecond,
+	}
+	meta := &activeRun{
+		senderID:     senderID,
+		isAdmin:      isAdmin,
+		imKey:        imKey,
+		workspace:    ws.Name,
+		agent:        sess.Agent,
+		triggerMsgID: triggerMsgID,
 	}
 
-	attempt := func(extSID string, turnPrompt string) (StreamResult, error) {
-		ctx, cancel := context.WithCancel(context.Background())
-		req := harness.TurnReq{
-			Prompt:          turnPrompt,
+	attempt := func(extSID string) (StreamResult, error) {
+		return e.runTurnAttempt(context.Background(), runner, harness.TurnReq{
+			Prompt:          prompt,
 			SessionID:       extSID,
 			WorkDir:         ws.Path,
 			Mode:            mode,
@@ -574,66 +769,14 @@ func (e *Engine) runWithFallback(
 			Env:             turnEnv,
 			IdleTimeout:     time.Duration(e.cfg.Bridge.IdleTimeoutSec) * time.Second,
 			MaxTimeout:      time.Duration(e.cfg.Bridge.MaxTimeoutSec) * time.Second,
-		}
-		handle, err := runner.StartTurn(ctx, req)
-		if err != nil {
-			cancel()
-			return StreamResult{Err: err}, err
-		}
-
-		ar := &activeRun{
-			senderID:  senderID,
-			isAdmin:   isAdmin,
-			imKey:     imKey,
-			workspace: ws.Name,
-			agent:     sess.Agent,
-			handle:    handle,
-			cancel:    cancel,
-			startedAt: time.Now(),
-		}
-		e.activeMu.Lock()
-		e.activeTurns[lockKey] = ar
-		e.activeMu.Unlock()
-		defer func() {
-			e.activeMu.Lock()
-			if e.activeTurns[lockKey] == ar {
-				delete(e.activeTurns, lockKey)
-			}
-			e.activeMu.Unlock()
-			cancel()
-		}()
-
-		label := sess.Agent
-		if model != "" {
-			label += "/" + model
-		}
-		if effort != "" {
-			label += " (" + effort + ")"
-		}
-		renderer := NewStreamRenderer(
-			e.platform,
-			target,
-			e.cfg.Bridge.BotTitle,
-			label,
-			RenderOptions{
-				Stream:         e.cfg.Bridge.StreamEnabled(),
-				ShowTools:      e.cfg.Bridge.ShowToolsEnabled(),
-				UpdateInterval: time.Duration(e.cfg.Bridge.CardUpdateIntervalM) * time.Millisecond,
-			},
-		)
-		res := renderer.Consume(ctx, handle.Events)
-		return res, res.Err
+		}, meta, lockKey, target, e.cfg.Bridge.BotTitle, label, renderOpts)
 	}
 
-	res, err := attempt(sess.ExternalSID, prompt)
+	res, err := attempt(sess.ExternalSID)
 	if err != nil && sess.ExternalSID != "" && errors.Is(err, harness.ErrSessionResumeFail) {
-		log.Printf("[engine] native resume failed for session %s (%v); recreating with recent turn summary", sess.ID, err)
+		slog.Warn("engine native resume failed; starting fresh external session", "session_id", sess.ID, "err", RedactSecret(err.Error()))
 		_ = e.store.UpdateSessionExternalSID(sess.ID, "")
-		fallbackPrompt := prompt
-		if recent, rerr := e.store.RecentTurns(imKey, ws.Name, 4); rerr == nil && len(recent) > 0 {
-			fallbackPrompt = formatCrossEngineContext(recent) + "\n\n" + prompt
-		}
-		res, _ = attempt("", fallbackPrompt)
+		res, _ = attempt("")
 		return res
 	}
 	if err != nil && res.SentMsgID == "" {
@@ -642,35 +785,32 @@ func (e *Engine) runWithFallback(
 	return res
 }
 
-func (e *Engine) effectiveSessionMode(sess *types.Session, ws config.WorkspaceConfig) (types.AccessMode, bool) {
-	if sess != nil && sess.Mode != "" {
-		return sess.Mode, false
-	}
+func (e *Engine) workspaceMode(ws config.WorkspaceConfig) types.AccessMode {
 	if ws.Mode != "" {
-		return types.AccessMode(ws.Mode), true
+		return types.AccessMode(ws.Mode)
 	}
-	return types.ModeWorkspace, true
+	return types.ModeWorkspace
 }
 
-func (e *Engine) effectiveSessionModel(sess *types.Session, ws config.WorkspaceConfig) (string, bool) {
-	if sess != nil && sess.Model != "" {
-		return sess.Model, false
-	}
+func (e *Engine) workspaceModel(ws config.WorkspaceConfig, agent string) string {
 	if ws.Model != "" {
-		return ws.Model, true
-	}
-	agent := ws.Agent
-	if sess != nil && sess.Agent != "" {
-		agent = sess.Agent
+		return ws.Model
 	}
 	switch agent {
 	case "codex":
-		return e.cfg.Codex.Model, true
+		return e.cfg.Codex.Model
 	case "claude":
-		return e.cfg.Claude.Model, true
+		return e.cfg.Claude.Model
 	default:
-		return "", true
+		return ""
 	}
+}
+
+func (e *Engine) agentEffort(agent string) string {
+	if agent == "codex" {
+		return e.cfg.Codex.ReasoningEffort
+	}
+	return ""
 }
 
 func (e *Engine) ensureActiveSession(imKey string, ws config.WorkspaceConfig) (*types.Session, error) {
@@ -681,49 +821,36 @@ func (e *Engine) ensureActiveSession(imKey string, ws config.WorkspaceConfig) (*
 	if sess != nil {
 		return sess, nil
 	}
-	// Leave model and mode empty so the session follows workspace config defaults until explicitly overridden via /model or /mode.
-	return e.store.CreateSession(imKey, ws.Name, ws.Agent, "", "")
+	return e.store.CreateSession(imKey, ws.Name, ws.Agent)
+}
+
+func buildContextHeader(platform, senderID, chatID, chatType, msgID, imKey, wsName, extraMeta string) string {
+	meta := fmt.Sprintf(
+		"[IM Context] platform=%s sender=%s chat=%s chat_type=%s",
+		platform, senderID, chatID, chatType,
+	)
+	if msgID != "" {
+		meta += " msg_id=" + msgID
+	}
+	meta += fmt.Sprintf(" session=%s workspace=%s", imKey, wsName)
+	if strings.TrimSpace(extraMeta) != "" {
+		meta += " " + strings.TrimSpace(extraMeta)
+	}
+	return meta
 }
 
 func (e *Engine) buildUserPrompt(
 	msg types.InboundMsg,
 	imKey string,
 	ws config.WorkspaceConfig,
-	isFresh bool,
-	proactiveNote string,
 	quotedText string,
 	files []string,
 ) string {
-	var parts []string
-
-	// Objective IM metadata header injected by bridge on every turn.
-	parts = append(parts, fmt.Sprintf(
-		"[IM Context] platform=%s sender=%s chat=%s chat_type=%s msg_id=%s session=%s workspace=%s",
-		msg.Platform, msg.SenderID, msg.ChatID, msg.ChatType, msg.MessageID, imKey, ws.Name,
-	))
-
-	if strings.TrimSpace(e.cfg.Bridge.PromptPreamble) != "" {
-		p := e.cfg.Bridge.PromptPreamble
-		p = strings.ReplaceAll(p, "{{sender_id}}", msg.SenderID)
-		p = strings.ReplaceAll(p, "{{chat_id}}", msg.ChatID)
-		p = strings.ReplaceAll(p, "{{chat_type}}", msg.ChatType)
-		p = strings.ReplaceAll(p, "{{msg_id}}", msg.MessageID)
-		p = strings.ReplaceAll(p, "{{session_key}}", imKey)
-		p = strings.ReplaceAll(p, "{{workspace}}", ws.Name)
-		parts = append(parts, strings.TrimSpace(p))
+	parts := []string{
+		buildContextHeader(msg.Platform, msg.SenderID, msg.ChatID, msg.ChatType, msg.MessageID, imKey, ws.Name, ""),
 	}
 
-	if isFresh {
-		hint := fmt.Sprintf(
-			"[Bridge 能力提示] 当前会话键 `--session %s`（工作区 `%s`）。需要向聊天发送文件或图片时，可执行 `cc-bridge send --session %s --file <path>` 或 `--image <path>`；如需创建定时 AI 巡检任务，可执行 `cc-bridge cron add --name ... --expr ... --ws %s --session %s --prompt ...`（支持 `--once`、`--max-runs <n>`、`--expires-at <2h|YYYY-MM-DD HH:MM>` 控制一次性或自动过期；环境变量 CC_BRIDGE_SOCK / CC_BRIDGE_TOKEN / CC_BRIDGE_SENDER_ID 已自动注入）。",
-			imKey, ws.Name, imKey, ws.Name, imKey,
-		)
-		parts = append(parts, hint)
-	}
-
-	if proactiveNote != "" {
-		parts = append(parts, proactiveNote)
-	} else if quotedText != "" {
+	if quotedText != "" {
 		parts = append(parts, "[引用消息内容]\n"+quotedText)
 	}
 
@@ -742,29 +869,7 @@ func (e *Engine) buildUserPrompt(
 	return strings.Join(parts, "\n\n")
 }
 
-func formatCrossEngineContext(turns []types.Turn) string {
-	var sb strings.Builder
-	sb.WriteString("[近期会话续接上下文（仅作背景参考）]\n")
-	for _, t := range turns {
-		sb.WriteString("用户: ")
-		sb.WriteString(truncate(t.UserText, 240))
-		sb.WriteString("\n助手: ")
-		sb.WriteString(truncate(t.AssistantText, 400))
-		sb.WriteString("\n---\n")
-	}
-	return strings.TrimSpace(sb.String())
-}
-
 // --- Slash Commands ---
-
-func isAdminOnlyCommand(cmd string) bool {
-	switch cmd {
-	case "/agent", "/model", "/effort", "/mode", "/ws":
-		return true
-	default:
-		return false
-	}
-}
 
 func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target types.Target, isAdmin bool) {
 	fields := strings.Fields(msg.Text)
@@ -779,16 +884,14 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		cmd = "/new"
 	case "/id":
 		cmd = "/whoami"
-	case "/think":
-		cmd = "/effort"
 	}
 
-	if isAdminOnlyCommand(cmd) && !isAdmin {
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("命令 `%s` 仅限桥接管理员使用。", cmd), "orange")
+	if cmd == "/agent" && !isAdmin {
+		e.replySimple(target, e.cfg.Bridge.BotTitle, "命令 `/agent` 仅限桥接管理员使用。", "orange")
 		return
 	}
 
-	ws := e.resolveWorkspace(imKey, isAdmin)
+	ws := e.defaultWorkspace()
 	lockKey := fmt.Sprintf("%s|%s", imKey, ws.Name)
 
 	switch cmd {
@@ -819,35 +922,22 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "- **工作区**: `%s` (`%s`)\n", ws.Name, ws.Path)
+		agent := ws.Agent
 		if sess != nil {
-			effModel, modelDefault := e.effectiveSessionModel(sess, ws)
-			model := valueOr(effModel, "default")
-			if modelDefault && effModel != "" {
-				model += " (默认)"
-			}
-			eff := sess.Effort
-			if eff == "" {
-				if sess.Agent == "codex" && e.cfg.Codex.ReasoningEffort != "" {
-					eff = e.cfg.Codex.ReasoningEffort + " (默认)"
-				} else {
-					eff = "default"
-				}
-			}
-			effMode, modeDefault := e.effectiveSessionMode(sess, ws)
-			modeStr := string(effMode)
-			if modeDefault {
-				modeStr += " (默认)"
-			}
+			agent = sess.Agent
+		}
+		model := valueOr(e.workspaceModel(ws, agent), "default")
+		effort := valueOr(e.agentEffort(agent), "default")
+		mode := e.workspaceMode(ws)
+		fmt.Fprintf(&sb, "- **引擎 / 模型 / 思考等级 / 模式**: `%s` / `%s` / `%s` / `%s`\n", agent, model, effort, mode)
+		if sess != nil {
 			sid := sess.ExternalSID
 			if sid == "" {
 				sid = "（未启动）"
 			} else if len(sid) > 12 {
 				sid = sid[:12] + "…"
 			}
-			fmt.Fprintf(&sb, "- **引擎 / 模型 / 思考等级 / 模式**: `%s` / `%s` / `%s` / `%s`\n", sess.Agent, model, eff, modeStr)
 			fmt.Fprintf(&sb, "- **会话 ID**: `%s` (外部 `%s`)\n", sess.ID, sid)
-		} else {
-			fmt.Fprintf(&sb, "- **默认引擎**: `%s`\n", ws.Agent)
 		}
 		if ar != nil {
 			fmt.Fprintf(&sb, "- **运行状态**: ⏳ 运行中（已耗时 %.0fs）\n", time.Since(ar.startedAt).Seconds())
@@ -858,7 +948,7 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		e.replySimple(target, "当前状态", sb.String(), "blue")
 
 	case "/whoami":
-		body := fmt.Sprintf("- **你的 open_id**: `%s`\n- **桥接管理员**: `%v`\n- **会话键**: `%s`\n- **当前工作区**: `%s`",
+		body := fmt.Sprintf("- **你的 open_id**: `%s`\n- **桥接管理员**: `%v`\n- **会话键**: `%s`\n- **工作区**: `%s`",
 			msg.SenderID, isAdmin, imKey, ws.Name)
 		e.replySimple(target, "身份信息", body, "blue")
 
@@ -869,21 +959,18 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 			c, desc string
 			admin   bool
 		}{
-			{"/status", "查看当前工作区、引擎、模型与运行状态", false},
+			{"/status", "查看当前工作区、引擎与运行状态", false},
 			{"/new", "开启全新外部会话（不带旧上下文）", false},
 			{"/stop", "立即中断当前正在运行的任务", false},
 			{"/whoami", "查看 open_id 与会话键", false},
-			{"/list", "列出当前工作区历史会话", false},
-			{"/use <id>", "切回指定历史会话", false},
 			{"/cron list|add|del|pause|resume|run", "管理定时 AI 任务", false},
-			{"/agent <codex|claude>", "切换当前工作区活跃 Harness（保留旧会话并自动续接增量上下文）", true},
-			{"/model <name|default> [effort]", "同会话内切换模型（可选同时指定思考等级）", true},
-			{"/effort <low|medium|high|xhigh|max|default>", "同会话内切换思考等级（别名 /think）", true},
-			{"/mode <ro|ws|full|default>", "切换当前会话权限模式（default 恢复跟随配置）", true},
-			{"/ws [group] / /ws use <name>", "查看或切换工作区", true},
+			{"/agent <codex|claude>", "切换活跃 Harness（各自保留原生会话）", true},
 		}
 		for _, item := range cmds {
 			if item.admin && !isAdmin {
+				continue
+			}
+			if strings.HasPrefix(item.c, "/cron") && !e.cronEnabled() {
 				continue
 			}
 			fmt.Fprintf(&sb, "- `%s` — %s\n", item.c, item.desc)
@@ -901,57 +988,20 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		}
 		prev, _ := e.store.GetActiveSession(imKey, ws.Name)
 		agent := ws.Agent
-		model := ""
-		var mode types.AccessMode
 		if prev != nil {
 			agent = prev.Agent
-			model = prev.Model
-			mode = prev.Mode
 		}
-		sess, err := e.store.CreateSession(imKey, ws.Name, agent, model, mode)
+		sess, err := e.store.CreateSession(imKey, ws.Name, agent)
 		if err != nil {
 			e.replySimple(target, e.cfg.Bridge.BotTitle, "创建新会话失败："+err.Error(), "red")
 			return
 		}
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("✨ 已开启新会话 `%s`（引擎 `%s`，工作区 `%s`）。请直接发新问题。", sess.ID, sess.Agent, ws.Name), "green")
-
-	case "/list":
-		list, err := e.store.ListSessions(imKey, ws.Name, 10)
-		if err != nil || len(list) == 0 {
-			e.replySimple(target, "历史会话", "当前工作区暂无历史会话。", "grey")
-			return
-		}
-		var sb strings.Builder
-		for _, s := range list {
-			mark := "  "
-			if s.IsActive {
-				mark = "👉"
-			}
-			effMode, _ := e.effectiveSessionMode(s, ws)
-			fmt.Fprintf(&sb, "%s `%s` · `%s` · `%s` · %s\n", mark, s.ID, s.Agent, effMode, s.UpdatedAt.Local().Format("01-02 15:04"))
-		}
-		sb.WriteString("\n使用 `/use <id>` 切换回任意会话。")
-		e.replySimple(target, "历史会话 ("+ws.Name+")", sb.String(), "blue")
-
-	case "/use":
-		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/use <session_id>`", "orange")
-			return
-		}
-		sess, err := e.store.GetSessionByID(args[0])
-		if err != nil || sess == nil || sess.IMKey != imKey {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "未找到该会话 ID。", "orange")
-			return
-		}
-		if err := e.store.ActivateSession(sess); err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "切换会话失败："+err.Error(), "red")
-			return
-		}
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已切换回会话 `%s`（引擎 `%s`，工作区 `%s`）。", sess.ID, sess.Agent, sess.Workspace), "green")
+		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("✨ 已开启新会话 `%s`（引擎 `%s`）。请直接发新问题。", sess.ID, sess.Agent), "green")
 
 	case "/agent":
+		avail := e.availableAgentNames()
 		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/agent codex` 或 `/agent claude`", "orange")
+			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("用法：`/agent <名称>`（可选：%s）", strings.Join(avail, "、")), "orange")
 			return
 		}
 		e.activeMu.Lock()
@@ -963,458 +1013,70 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 		}
 		targetAgent := strings.ToLower(args[0])
 		if _, ok := e.runners[targetAgent]; !ok {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("不支持的引擎 `%s`（可选：`codex`、`claude`）", targetAgent), "orange")
+			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("不支持的引擎 `%s`（可选：%s）", targetAgent, strings.Join(avail, "、")), "orange")
 			return
 		}
 		existing, _ := e.store.FindLatestSessionByAgent(imKey, ws.Name, targetAgent)
 		if existing != nil {
 			_ = e.store.ActivateSession(existing)
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已切换至 `%s`（恢复会话 `%s`，如期间在其他引擎有新增对话将自动带入增量上下文）。", targetAgent, existing.ID), "green")
+			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已切换至 `%s`（恢复会话 `%s`）。", targetAgent, existing.ID), "green")
 			return
 		}
-		sess, err := e.store.CreateSession(imKey, ws.Name, targetAgent, "", "")
+		sess, err := e.store.CreateSession(imKey, ws.Name, targetAgent)
 		if err != nil {
 			e.replySimple(target, e.cfg.Bridge.BotTitle, "切换引擎失败："+err.Error(), "red")
 			return
 		}
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已切换至 `%s`（新会话 `%s`，首轮将自动续接近期对话上下文）。", targetAgent, sess.ID), "green")
-
-	case "/model":
-		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/model <模型名> [思考等级]` 或 `/model default`", "orange")
-			return
-		}
-		sess, err := e.ensureActiveSession(imKey, ws)
-		if err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "操作失败："+err.Error(), "red")
-			return
-		}
-		m := args[0]
-		if _, isMode := types.ParseAccessMode(strings.ToLower(m)); isMode {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("`%s` 是权限模式而非模型名；如需切换权限模式请使用 `/mode %s`。", m, strings.ToLower(m)), "orange")
-			return
-		}
-		if strings.EqualFold(m, "default") {
-			m = ""
-		}
-		_ = e.store.UpdateSessionModel(sess.ID, m)
-		if len(args) >= 2 {
-			eff, ok := normalizeEffort(args[1])
-			if !ok {
-				e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("模型已设为 `%s`，但思考等级 `%s` 无效（可选：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`default`）。", valueOr(m, "default"), args[1]), "orange")
-				return
-			}
-			_ = e.store.UpdateSessionEffort(sess.ID, eff)
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("当前会话模型已设置为 `%s`，思考等级已设置为 `%s`（同会话内立即生效）。", valueOr(m, "default"), valueOr(eff, "default")), "green")
-			return
-		}
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("当前会话模型已设置为：`%s`（同会话内立即生效）。", valueOr(m, "default")), "green")
-
-	case "/effort":
-		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/effort <low|medium|high|xhigh|max|minimal|none|default>`（别名 `/think`）", "orange")
-			return
-		}
-		eff, ok := normalizeEffort(args[0])
-		if !ok {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("无效思考等级 `%s`，可选：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`default`。", args[0]), "orange")
-			return
-		}
-		sess, err := e.ensureActiveSession(imKey, ws)
-		if err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "操作失败："+err.Error(), "red")
-			return
-		}
-		_ = e.store.UpdateSessionEffort(sess.ID, eff)
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("当前会话思考等级已设置为：`%s`（同会话内立即生效）。", valueOr(eff, "default")), "green")
-
-	case "/mode":
-		if len(args) == 0 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/mode ro|ws|full|default`", "orange")
-			return
-		}
-		rawMode := strings.ToLower(args[0])
-		if rawMode == "default" || rawMode == "reset" {
-			sess, err := e.ensureActiveSession(imKey, ws)
-			if err != nil {
-				e.replySimple(target, e.cfg.Bridge.BotTitle, "操作失败："+err.Error(), "red")
-				return
-			}
-			_ = e.store.UpdateSessionMode(sess.ID, "")
-			sess.Mode = ""
-			effMode, _ := e.effectiveSessionMode(sess, ws)
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("当前会话权限模式已恢复跟随配置默认：`%s`", effMode), "green")
-			return
-		}
-		m, ok := types.ParseAccessMode(rawMode)
-		if !ok {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "无效模式，可选：`ro`、`ws`、`full`、`default`", "orange")
-			return
-		}
-		sess, err := e.ensureActiveSession(imKey, ws)
-		if err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "操作失败："+err.Error(), "red")
-			return
-		}
-		_ = e.store.UpdateSessionMode(sess.ID, m)
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("当前会话权限模式已调整为：`%s`", m), "green")
-
-	case "/ws":
-		if len(args) >= 2 && strings.EqualFold(args[0], "use") {
-			targetWS := args[1]
-			w, exists := e.cfg.Workspaces[targetWS]
-			if !exists {
-				e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到工作区 `%s`。", targetWS), "orange")
-				return
-			}
-			_ = e.store.SetChatWorkspace(imKey, w.Name)
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("📂 已切换到工作区 `%s`（`%s`，默认引擎 `%s`）。", w.Name, w.Path, w.Agent), "green")
-			return
-		}
-		filterGroup := ""
-		if len(args) >= 1 {
-			filterGroup = args[0]
-		}
-		card := e.buildWorkspaceCard(ws.Name, filterGroup, imKey)
-		_, _ = e.platform.Send(context.Background(), target, types.OutboundMsg{RawCard: card})
+		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已切换至 `%s`（新会话 `%s`）。", targetAgent, sess.ID), "green")
 
 	case "/cron":
-		e.handleCronSlash(args, msg.SenderID, imKey, target, isAdmin, ws)
+		e.handleCronSlash(args, msg.SenderID, imKey, target, isAdmin, ws.Name, ws.Agent)
 
 	default:
 		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未知指令 `%s`，发送 `/help` 查看支持列表。", cmd), "orange")
 	}
 }
 
-func (e *Engine) canManageCronJob(senderID string, isAdmin bool, imKey string, job types.CronJob) bool {
-	if isAdmin {
-		return true
-	}
-	if job.TargetIMKey != imKey {
-		return false
-	}
-	if job.OwnerID != "" && job.OwnerID != senderID {
-		return false
-	}
-	return true
-}
-
-func (e *Engine) handleCronSlash(args []string, senderID, imKey string, target types.Target, isAdmin bool, ws config.WorkspaceConfig) {
-	if len(args) == 0 || strings.EqualFold(args[0], "list") {
-		allJobs, err := e.store.ListCronJobs()
-		var jobs []types.CronJob
-		if err == nil {
-			for _, j := range allJobs {
-				if e.canManageCronJob(senderID, isAdmin, imKey, j) {
-					jobs = append(jobs, j)
-				}
-			}
-		}
-		if err != nil || len(jobs) == 0 {
-			e.replySimple(target, "定时任务", "当前没有已配置的定时任务。\n\n示例：`/cron add 日报巡检 | 0 9 * * * | 检查昨日异常并汇总`", "grey")
-			return
-		}
-		var sb strings.Builder
-		for _, j := range jobs {
-			st := "🟢"
-			if !j.Enabled {
-				st = "⏸"
-			}
-			var meta []string
-			if j.MaxRuns > 0 {
-				meta = append(meta, fmt.Sprintf("runs=%d/%d", j.RunCount, j.MaxRuns))
-			} else if j.RunCount > 0 {
-				meta = append(meta, fmt.Sprintf("runs=%d", j.RunCount))
-			}
-			if j.ExpiresAt != "" {
-				expDisp := j.ExpiresAt
-				if t, err := time.Parse(time.RFC3339, j.ExpiresAt); err == nil {
-					expDisp = t.Local().Format("01-02 15:04")
-				}
-				meta = append(meta, "截止 "+expDisp)
-			}
-			metaStr := ""
-			if len(meta) > 0 {
-				metaStr = ", " + strings.Join(meta, ", ")
-			}
-			fmt.Fprintf(&sb, "%s `%s` **%s** (`%s`, ws=`%s`, agent=`%s`%s)\n  - 上次运行：%s (%s)\n",
-				st, j.ID, j.Name, j.Expr, j.Workspace, j.Agent, metaStr, valueOr(j.LastRunAt, "从未"), valueOr(j.LastStatus, "-"))
-		}
-		e.replySimple(target, "定时任务列表", sb.String(), "blue")
-		return
-	}
-
-	sub := strings.ToLower(args[0])
-	switch sub {
-	case "del", "delete":
-		if len(args) < 2 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/cron del <id>`", "orange")
-			return
-		}
-		job, err := e.store.GetCronJob(args[1])
-		if err != nil || job == nil || !e.canManageCronJob(senderID, isAdmin, imKey, *job) {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到或无权操作定时任务 `%s`。", args[1]), "orange")
-			return
-		}
-		ok, _ := e.store.DeleteCronJob(args[1])
-		_ = e.scheduler.Reload()
-		if ok {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已删除定时任务 `%s`。", args[1]), "green")
-		} else {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到定时任务 `%s`。", args[1]), "orange")
-		}
-	case "pause", "resume":
-		if len(args) < 2 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/cron "+sub+" <id>`", "orange")
-			return
-		}
-		job, err := e.store.GetCronJob(args[1])
-		if err != nil || job == nil || !e.canManageCronJob(senderID, isAdmin, imKey, *job) {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到或无权操作定时任务 `%s`。", args[1]), "orange")
-			return
-		}
-		en := sub == "resume"
-		ok, _ := e.store.SetCronJobEnabled(args[1], en)
-		_ = e.scheduler.Reload()
-		if ok {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("定时任务 `%s` 已%s。", args[1], map[bool]string{true: "恢复", false: "暂停"}[en]), "green")
-		} else {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到定时任务 `%s`。", args[1]), "orange")
-		}
-	case "run":
-		if len(args) < 2 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/cron run <id>`", "orange")
-			return
-		}
-		job, err := e.store.GetCronJob(args[1])
-		if err != nil || job == nil || !e.canManageCronJob(senderID, isAdmin, imKey, *job) {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("未找到或无权操作定时任务 `%s`。", args[1]), "orange")
-			return
-		}
-		if err := e.scheduler.RunNow(context.Background(), args[1]); err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "触发失败："+err.Error(), "red")
-			return
-		}
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("已手动触发定时任务 `%s`，结果将在完成后推送。", args[1]), "green")
-	case "add":
-		raw := strings.TrimSpace(strings.Join(args[1:], " "))
-		parts := strings.SplitN(raw, "|", 3)
-		if len(parts) < 3 {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "用法：`/cron add 名称 | 0 9 * * * | 提示词`", "orange")
-			return
-		}
-		name := strings.TrimSpace(parts[0])
-		expr := strings.TrimSpace(parts[1])
-		prompt := strings.TrimSpace(parts[2])
-		if err := cron.ValidateExpr(expr); err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "Cron 表达式无效："+err.Error(), "red")
-			return
-		}
-		job, err := e.store.UpsertCronJob(types.CronJob{
-			Name:        name,
-			Expr:        expr,
-			Timezone:    "Asia/Shanghai",
-			Workspace:   ws.Name,
-			Agent:       ws.Agent,
-			OwnerID:     senderID,
-			Prompt:      prompt,
-			TargetIMKey: imKey,
-			Enabled:     true,
-		})
-		if err != nil {
-			e.replySimple(target, e.cfg.Bridge.BotTitle, "保存失败："+err.Error(), "red")
-			return
-		}
-		_ = e.scheduler.Reload()
-		e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("✅ 已创建定时任务 `%s`（**%s**，表达式 `%s`）。", job.ID, job.Name, job.Expr), "green")
-	default:
-		e.replySimple(target, e.cfg.Bridge.BotTitle, "支持子命令：`list`、`add`、`del`、`pause`、`resume`、`run`", "orange")
-	}
-}
-
-// --- Scheduled Cron Execution (Stateless Turn) ---
-
-func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, string, error) {
-	ws, exists := e.cfg.Workspaces[job.Workspace]
-	if !exists {
-		return "", "", fmt.Errorf("workspace %q not found", job.Workspace)
-	}
-	agentName := job.Agent
-	if agentName == "" {
-		agentName = ws.Agent
-	}
-	runner, ok := e.runners[agentName]
-	if !ok {
-		return "", "", fmt.Errorf("runner %q not found", agentName)
-	}
-
-	e.sem <- struct{}{}
-	defer func() { <-e.sem }()
-
-	target := parseIMKeyToTarget(job.TargetIMKey)
-	senderID := strings.TrimSpace(job.OwnerID)
-	if senderID == "" {
-		senderID = "cron:" + job.ID
-	}
-	isAdmin := len(e.cfg.IM.Feishu.AdminUsers) == 0 || (job.OwnerID != "" && e.cfg.IsBridgeAdmin(job.OwnerID))
-
-	var promptParts []string
-	promptParts = append(promptParts, fmt.Sprintf(
-		"[IM Context] platform=%s sender=%s chat=%s chat_type=cron session=%s workspace=%s cron_job=%s",
-		valueOr(target.Platform, "feishu"), senderID, target.ChatID, job.TargetIMKey, ws.Name, job.ID,
-	))
-	if strings.TrimSpace(e.cfg.Bridge.PromptPreamble) != "" {
-		p := e.cfg.Bridge.PromptPreamble
-		p = strings.ReplaceAll(p, "{{sender_id}}", senderID)
-		p = strings.ReplaceAll(p, "{{chat_id}}", target.ChatID)
-		p = strings.ReplaceAll(p, "{{chat_type}}", "cron")
-		p = strings.ReplaceAll(p, "{{msg_id}}", "")
-		p = strings.ReplaceAll(p, "{{session_key}}", job.TargetIMKey)
-		p = strings.ReplaceAll(p, "{{workspace}}", ws.Name)
-		promptParts = append(promptParts, strings.TrimSpace(p))
-	}
-	promptParts = append(promptParts, fmt.Sprintf(
-		"[定时任务: %s]\n当前会话键 `--session %s`（工作区 `%s`）。如需回传文件或图片，可执行 `cc-bridge send --session %s --file <path>` 或 `--image <path>`。若本任务属于条件告警/巡检且当前无需向用户发送任何消息，请仅回复 `NO_ALERT`（不要附带其他文字），网关将静默跳过发送。\n\n%s",
-		job.Name, job.TargetIMKey, ws.Name, job.TargetIMKey, job.Prompt,
-	))
-
-	runCtx, cancel := context.WithCancel(ctx)
-	req := harness.TurnReq{
-		Prompt:          strings.Join(promptParts, "\n\n"),
-		SessionID:       "", // Always stateless so it never pollutes user's interactive session
-		WorkDir:         ws.Path,
-		Mode:            types.AccessMode(ws.Mode),
-		Model:           ws.Model,
-		ReasoningEffort: e.cfg.Codex.ReasoningEffort,
-		Env: map[string]string{
-			"CC_BRIDGE_SOCK":        e.cfg.SocketPath(),
-			"CC_BRIDGE_TOKEN":       e.ipc.TokenFor(isAdmin),
-			"CC_BRIDGE_SENDER_ID":   senderID,
-			"CC_BRIDGE_CHAT_ID":     target.ChatID,
-			"CC_BRIDGE_CHAT_TYPE":   "cron",
-			"CC_BRIDGE_SESSION_KEY": job.TargetIMKey,
-			"CC_BRIDGE_WORKSPACE":   ws.Name,
-			"CC_BRIDGE_TRIGGER":     "cron",
-			"CC_BRIDGE_CRON_JOB_ID": job.ID,
-		},
-		IdleTimeout: time.Duration(e.cfg.Bridge.IdleTimeoutSec) * time.Second,
-		MaxTimeout:  time.Duration(e.cfg.Bridge.MaxTimeoutSec) * time.Second,
-		Ephemeral:   true,
-	}
-
-	handle, err := runner.StartTurn(runCtx, req)
-	if err != nil {
-		cancel()
-		_ = e.store.AppendTurnRecord(buildTurnRecord("cron:"+job.ID, job.TargetIMKey, ws.Name, agentName, senderID, "cron", job.Prompt, StreamResult{Err: err}))
-		return "", "", err
-	}
-
-	cronRunKey := "cron:" + job.ID
-	ar := &activeRun{
-		senderID:  senderID,
-		isAdmin:   isAdmin,
-		imKey:     job.TargetIMKey,
-		workspace: ws.Name,
-		agent:     agentName,
-		handle:    handle,
-		cancel:    cancel,
-		startedAt: time.Now(),
-	}
-	e.activeMu.Lock()
-	e.activeTurns[cronRunKey] = ar
-	e.activeMu.Unlock()
-	defer func() {
-		e.activeMu.Lock()
-		if e.activeTurns[cronRunKey] == ar {
-			delete(e.activeTurns, cronRunKey)
-		}
-		e.activeMu.Unlock()
-		cancel()
-	}()
-
-	renderer := NewStreamRenderer(
-		e.platform,
-		target,
-		"⏰ "+job.Name,
-		agentName,
-		RenderOptions{
-			Stream:         e.cfg.Bridge.StreamEnabled(),
-			ShowTools:      e.cfg.Bridge.ShowToolsEnabled(),
-			AllowSilent:    true,
-			UpdateInterval: time.Duration(e.cfg.Bridge.CardUpdateIntervalM) * time.Millisecond,
-		},
-	)
-	res := renderer.Consume(runCtx, handle.Events)
-	_ = e.store.AppendTurnRecord(buildTurnRecord("cron:"+job.ID, job.TargetIMKey, ws.Name, agentName, senderID, "cron", job.Prompt, res))
-	retErr := res.Err
-	if retErr == nil {
-		retErr = res.DeliveryErr
-	}
-	return res.FinalText, res.SentMsgID, retErr
-}
-
-// --- Interactive Card Callbacks ---
-
-func cardActionType(val map[string]any) string {
-	for _, key := range []string{"bridge_action", "action", "type", "op"} {
-		if s, ok := val[key].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
-	}
-	if d, ok := val["decision"].(string); ok && strings.TrimSpace(d) != "" {
-		return "approval:" + strings.TrimSpace(d)
-	}
-	return "card_action"
-}
+// --- Interactive Card Callbacks (External Hook Passthrough) ---
 
 func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*types.CardActionResp, error) {
 	startedAt := time.Now()
-	actionType := cardActionType(act.Value)
-	record := func(resp *types.CardActionResp, errText string) (*types.CardActionResp, error) {
-		toastType := ""
-		if resp != nil {
-			toastType = resp.ToastType
-		}
-		_ = e.store.AppendCardAction(types.CardActionAudit{
-			Operator:   act.Operator,
-			ChatID:     act.ChatID,
-			MessageID:  act.MessageID,
-			ActionType: actionType,
-			ToastType:  toastType,
-			DurationMs: time.Since(startedAt).Milliseconds(),
-			ErrorText:  truncate(errText, 500),
-		})
-		return resp, nil
-	}
-
 	if !e.cfg.IsUserAllowed(act.Operator) {
-		return record(&types.CardActionResp{ToastType: "error", ToastContent: "未授权用户"}, "unauthorized user")
+		slog.Warn("engine card_action rejected", "operator", act.Operator, "chat", act.ChatID, "msg", act.MessageID, "reason", "unauthorized")
+		return &types.CardActionResp{ToastType: "error", ToastContent: "未授权用户"}, nil
 	}
 
-	// 1. Built-in bridge workspace switch button.
-	if ba, _ := act.Value["bridge_action"].(string); ba == "ws_use" {
-		if !e.cfg.IsBridgeAdmin(act.Operator) {
-			return record(&types.CardActionResp{ToastType: "warning", ToastContent: "仅桥接管理员可切换工作区"}, "non-admin ws_use")
+	// Built-in in-flight Stop button on streaming progress cards.
+	if ba, _ := act.Value["bridge_action"].(string); ba == "stop_turn" {
+		runKey, _ := act.Value["run_key"].(string)
+		e.activeMu.Lock()
+		ar := e.activeTurns[runKey]
+		e.activeMu.Unlock()
+		if ar == nil {
+			return &types.CardActionResp{ToastType: "info", ToastContent: "任务已结束"}, nil
 		}
-		targetWS, _ := act.Value["workspace"].(string)
-		imKey, _ := act.Value["im_key"].(string)
-		if imKey == "" && act.ChatID != "" {
-			imKey = act.Platform + ":" + act.ChatID
+		if ar.senderID != act.Operator && !e.cfg.IsBridgeAdmin(act.Operator) {
+			return &types.CardActionResp{ToastType: "warning", ToastContent: "仅任务发起人或管理员可中断"}, nil
 		}
-		if w, exists := e.cfg.Workspaces[targetWS]; exists && imKey != "" {
-			_ = e.store.SetChatWorkspace(imKey, w.Name)
-			return record(&types.CardActionResp{
-				ToastType:    "success",
-				ToastContent: fmt.Sprintf("已切换至工作区 %s", w.Name),
-				Card:         e.buildWorkspaceCard(w.Name, "", imKey),
-			}, "")
+		if ar.handle != nil {
+			ictx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = ar.handle.Interrupt(ictx)
+			cancel()
 		}
-		return record(&types.CardActionResp{ToastType: "error", ToastContent: "无效的工作区"}, "invalid workspace")
+		if ar.cancel != nil {
+			ar.cancel()
+		}
+		slog.Info("engine card_action stopped turn", "run_key", runKey, "operator", act.Operator)
+		return &types.CardActionResp{ToastType: "success", ToastContent: "⏹ 已发送中断指令"}, nil
 	}
 
-	// 2. External card action hook: forward verified operator identity to business handler.
+	// Built-in approval decision callback for interactive harness tool approvals.
+	if ba, _ := act.Value["bridge_action"].(string); ba == "approval_decision" && e.approvals != nil {
+		return e.approvals.HandleCallback(act, e.cfg.IsBridgeAdmin(act.Operator)), nil
+	}
+
 	if len(e.cfg.Hooks.CardActionCommand) == 0 {
-		return record(&types.CardActionResp{ToastType: "warning", ToastContent: "未配置卡片回调处理器"}, "no card hook configured")
+		return &types.CardActionResp{ToastType: "warning", ToastContent: "未配置卡片回调处理器"}, nil
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -1446,92 +1108,23 @@ func (e *Engine) HandleCardAction(ctx context.Context, act types.CardAction) (*t
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		errMsg := fmt.Sprintf("err=%v stderr=%s", err, strings.TrimSpace(stderr.String()))
-		log.Printf("[engine] card hook failed: %s", errMsg)
-		return record(&types.CardActionResp{ToastType: "error", ToastContent: "回调处理失败，请查看服务日志"}, errMsg)
+		slog.Warn("engine card_action hook failed",
+			"operator", act.Operator, "chat", act.ChatID, "dur_ms", time.Since(startedAt).Milliseconds(),
+			"err", RedactSecret(err.Error()), "stderr", RedactSecret(strings.TrimSpace(stderr.String())))
+		return &types.CardActionResp{ToastType: "error", ToastContent: "回调处理失败，请查看服务日志"}, nil
 	}
 
 	var hookResp types.CardActionResp
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &hookResp); err != nil {
-		errMsg := fmt.Sprintf("invalid json: %v", err)
-		log.Printf("[engine] invalid card hook json: %v raw=%s", err, stdout.String())
-		return record(&types.CardActionResp{ToastType: "error", ToastContent: "回调返回格式异常"}, errMsg)
+		slog.Warn("engine card_action invalid json",
+			"operator", act.Operator, "chat", act.ChatID, "dur_ms", time.Since(startedAt).Milliseconds(),
+			"err", err, "raw", truncate(RedactSecret(stdout.String()), 200))
+		return &types.CardActionResp{ToastType: "error", ToastContent: "回调返回格式异常"}, nil
 	}
-	if strings.TrimSpace(hookResp.ActionType) != "" {
-		actionType = strings.TrimSpace(hookResp.ActionType)
-	}
-	return record(&hookResp, "")
-}
-
-func (e *Engine) buildWorkspaceCard(activeWS, filterGroup, imKey string) map[string]any {
-	groups := make(map[string][]config.WorkspaceConfig)
-	for _, ws := range e.cfg.Workspaces {
-		if filterGroup != "" && !strings.EqualFold(ws.Group, filterGroup) {
-			continue
-		}
-		groups[ws.Group] = append(groups[ws.Group], ws)
-	}
-	gNames := make([]string, 0, len(groups))
-	for g := range groups {
-		gNames = append(gNames, g)
-	}
-	slices.Sort(gNames)
-
-	var elements []map[string]any
-	for _, g := range gNames {
-		list := groups[g]
-		slices.SortFunc(list, func(a, b config.WorkspaceConfig) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		elements = append(elements, map[string]any{
-			"tag":     "markdown",
-			"content": fmt.Sprintf("**分组：%s**", g),
-		})
-		var cols []map[string]any
-		for _, ws := range list {
-			btnType := "default"
-			label := ws.Name + " (" + ws.Agent + ")"
-			if ws.Name == activeWS {
-				btnType = "primary"
-				label = "✓ " + label
-			}
-			cols = append(cols, map[string]any{
-				"tag":    "column",
-				"width":  "auto",
-				"weight": 1,
-				"elements": []map[string]any{
-					{
-						"tag":  "button",
-						"type": btnType,
-						"text": map[string]any{"tag": "plain_text", "content": label},
-						"value": map[string]any{
-							"bridge_action": "ws_use",
-							"workspace":     ws.Name,
-							"im_key":        imKey,
-						},
-					},
-				},
-			})
-		}
-		elements = append(elements, map[string]any{
-			"tag":                "column_set",
-			"flex_mode":          "none",
-			"horizontal_spacing": "small",
-			"columns":            cols,
-		})
-	}
-	if len(elements) == 0 {
-		elements = append(elements, map[string]any{"tag": "markdown", "content": "未匹配到任何工作区。"})
-	}
-	return map[string]any{
-		"schema": "2.0",
-		"config": map[string]any{"wide_screen_mode": true, "update_multi": true},
-		"header": map[string]any{
-			"title":    map[string]any{"tag": "plain_text", "content": "选择工作区"},
-			"template": "blue",
-		},
-		"body": map[string]any{"elements": elements},
-	}
+	slog.Info("engine card_action ok",
+		"operator", act.Operator, "chat", act.ChatID, "msg", act.MessageID,
+		"toast", hookResp.ToastType, "dur_ms", time.Since(startedAt).Milliseconds())
+	return &hookResp, nil
 }
 
 func (e *Engine) replySimple(target types.Target, title, markdown, template string) {
@@ -1542,7 +1135,7 @@ func (e *Engine) replySimple(target types.Target, title, markdown, template stri
 		Markdown: markdown,
 		Template: template,
 	}); err != nil {
-		log.Printf("[engine] reply failed: %v", err)
+		slog.Warn("engine reply failed", "err", RedactSecret(err.Error()))
 	}
 }
 
@@ -1554,16 +1147,13 @@ func truncate(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "…"
 }
 
-func normalizeEffort(raw string) (string, bool) {
-	v := strings.ToLower(strings.TrimSpace(raw))
-	switch v {
-	case "default", "reset":
-		return "", true
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-		return v, true
-	default:
-		return "", false
+func (e *Engine) availableAgentNames() []string {
+	names := make([]string, 0, len(e.runners))
+	for k := range e.runners {
+		names = append(names, k)
 	}
+	slices.Sort(names)
+	return names
 }
 
 func valueOr(s, fallback string) string {

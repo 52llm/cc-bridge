@@ -2,9 +2,46 @@ package im
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
+
+var emailPattern = regexp.MustCompile(`([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})`)
+
+// MaskEmails breaks raw email literals with a zero-width space so Feishu enterprise
+// tenant moderation does not reject cards with 400 EMAIL_ADDRESS.
+func MaskEmails(s string) string {
+	if !strings.Contains(s, "@") {
+		return s
+	}
+	return emailPattern.ReplaceAllString(s, "${1}\u200b@${2}")
+}
+
+func buildCardSummary(explicit, title, markdown string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return truncateSummary(s, 80)
+	}
+	for _, line := range strings.Split(markdown, "\n") {
+		cleaned := strings.TrimSpace(strings.TrimLeft(line, "#>*`- "))
+		if cleaned != "" && cleaned != "---" {
+			return truncateSummary(cleaned, 80)
+		}
+	}
+	if s := strings.TrimSpace(title); s != "" {
+		return truncateSummary(s, 80)
+	}
+	return "消息"
+}
+
+func truncateSummary(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
 
 const (
 	// Feishu Card 2.0 enforces a hard limit of 5 tables per card (ErrCode 11310)

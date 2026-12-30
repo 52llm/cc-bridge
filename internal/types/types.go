@@ -84,10 +84,14 @@ type InboundMsg struct {
 }
 
 type OutboundMsg struct {
-	Title    string
-	Markdown string
-	Template string         // Feishu card header color: blue/green/orange/red/grey/wathet
-	RawCard  map[string]any // Optional full Card 2.0 JSON (overrides Markdown/Title)
+	Title      string
+	Markdown   string
+	Template   string         // Feishu card header color: blue/green/orange/red/grey/wathet
+	Streaming  bool           // True while turn is in-flight (enables Card 2.0 streaming_mode)
+	Summary    string         // Optional chat-list preview summary (avoids "[卡片消息]")
+	StopRunKey string         // Optional run key to render an in-card Stop button while running
+	ToolSteps  []string       // Optional tool progress lines (auto-collapsed when >= 3)
+	RawCard    map[string]any // Optional full Card 2.0 JSON (overrides Markdown/Title)
 }
 
 type CardAction struct {
@@ -111,67 +115,45 @@ type Session struct {
 	Workspace   string
 	Agent       string // "codex" | "claude"
 	ExternalSID string
-	Model       string
-	Effort      string
-	Mode        AccessMode
 	IsActive    bool
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
 
-type ToolCall struct {
-	Name   string `json:"name"`
-	Status string `json:"status,omitempty"` // "done" | "started" | "info"
-}
+const (
+	CronScheduleCron = "cron"
+	CronScheduleOnce = "once"
 
-type Turn struct {
-	ID            int64      `json:"id"`
-	SessionID     string     `json:"session_id"`
-	IMKey         string     `json:"im_key"`
-	Workspace     string     `json:"workspace"`
-	Agent         string     `json:"agent"`
-	SenderID      string     `json:"sender_id,omitempty"`
-	Trigger       string     `json:"trigger"` // "im" | "cron"
-	Status        string     `json:"status"`  // "ok" | "error" | "aborted"
-	DurationMs    int64      `json:"duration_ms"`
-	InputTokens   int64      `json:"input_tokens,omitempty"`
-	CachedTokens  int64      `json:"cached_tokens,omitempty"`
-	OutputTokens  int64      `json:"output_tokens,omitempty"`
-	ToolCalls     []ToolCall `json:"tool_calls,omitempty"`
-	ErrorText     string     `json:"error_text,omitempty"`
-	UserText      string     `json:"user_text"`
-	AssistantText string     `json:"assistant_text"`
-	CreatedAt     time.Time  `json:"created_at"`
-}
+	CronKindAgent  = "agent"
+	CronKindRemind = "remind"
+	CronKindExec   = "exec"
 
-type CardActionAudit struct {
-	ID         int64     `json:"id"`
-	Operator   string    `json:"operator"`
-	ChatID     string    `json:"chat_id"`
-	MessageID  string    `json:"message_id"`
-	ActionType string    `json:"action_type"`
-	ToastType  string    `json:"toast_type"`
-	DurationMs int64     `json:"duration_ms"`
-	ErrorText  string    `json:"error_text,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-}
+	CronSessionStateless = "stateless"
+	CronSessionJob       = "job"
+)
 
 type CronJob struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Expr        string `json:"expr"`
-	Timezone    string `json:"timezone"`
-	Workspace   string `json:"workspace"`
-	Agent       string `json:"agent"`
-	OwnerID     string `json:"owner_id"`
-	Prompt      string `json:"prompt"`
-	TargetIMKey string `json:"target_im_key"`
-	Enabled     bool   `json:"enabled"`
-	RunCount    int    `json:"run_count"`
-	MaxRuns     int    `json:"max_runs,omitempty"`
-	ExpiresAt   string `json:"expires_at,omitempty"`
-	LastRunAt   string `json:"last_run_at"`
-	LastStatus  string `json:"last_status"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	ScheduleType string `json:"schedule_type,omitempty"` // "cron" (default) | "once"
+	Expr         string `json:"expr,omitempty"`          // 5-field cron expression (for schedule_type="cron")
+	RunAt        string `json:"run_at,omitempty"`        // RFC3339 timestamp (for schedule_type="once")
+	Timezone     string `json:"timezone"`
+	Kind         string `json:"kind,omitempty"`          // "agent" (default) | "remind" | "exec"
+	Workspace    string `json:"workspace"`
+	Agent        string `json:"agent"`
+	OwnerID      string `json:"owner_id"`
+	Prompt       string `json:"prompt,omitempty"`        // AI prompt or remind text
+	Command      string `json:"command,omitempty"`       // Shell command (for kind="exec")
+	SessionMode  string `json:"session_mode,omitempty"`  // "stateless" (default) | "job"
+	ExternalSID  string `json:"external_sid,omitempty"`  // Dedicated external session ID when session_mode="job"
+	TargetIMKey  string `json:"target_im_key"`
+	Enabled      bool   `json:"enabled"`
+	RunCount     int    `json:"run_count"`
+	MaxRuns      int    `json:"max_runs,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
+	LastRunAt    string `json:"last_run_at"`
+	LastStatus   string `json:"last_status"`
 }
 
 // OutboundRecord persists readable text of messages/cards sent by the bridge so
@@ -182,12 +164,4 @@ type OutboundRecord struct {
 	Title     string    `json:"title"`
 	Body      string    `json:"body"`
 	CreatedAt time.Time `json:"created_at"`
-}
-
-// ProactiveContext remembers a proactively pushed message so quoting it resumes context.
-type ProactiveContext struct {
-	JobName   string
-	Workspace string
-	Summary   string
-	SentAt    time.Time
 }

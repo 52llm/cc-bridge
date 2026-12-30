@@ -40,6 +40,16 @@ func NewCodexRunner(cfg config.CodexConfig, dataDir string, baseEnv map[string]s
 
 func (r *CodexRunner) Name() string { return "codex" }
 
+func (r *CodexRunner) Capabilities() Capabilities {
+	return Capabilities{
+		Steer:           true,
+		Approval:        true,
+		ReasoningStream: false,
+		ToolStream:      true,
+		Resume:          true,
+	}
+}
+
 func (r *CodexRunner) Close() error {
 	r.mu.Lock()
 	r.closed = true
@@ -108,25 +118,62 @@ func envSignature(env map[string]string) string {
 	return b.String()
 }
 
-func buildThreadEnvConfig(env map[string]string) map[string]any {
-	if len(env) == 0 {
-		return nil
+func runtimeSignature(env map[string]string, mcp *MCPBridgeEndpoint) string {
+	var b strings.Builder
+	b.WriteString(envSignature(env))
+	if mcp != nil {
+		b.WriteString("|mcp=")
+		b.WriteString(mcp.URL)
+		b.WriteByte('|')
+		b.WriteString(mcp.SessionKey)
+		b.WriteByte('|')
+		b.WriteString(mcp.Workspace)
 	}
-	envCopy := make(map[string]string, len(env))
-	for k, v := range env {
-		if v != "" {
-			envCopy[k] = v
+	return b.String()
+}
+
+func buildThreadEnvConfig(env map[string]string) map[string]any {
+	return buildThreadRuntimeConfig(env, nil)
+}
+
+func buildThreadRuntimeConfig(env map[string]string, mcp *MCPBridgeEndpoint) map[string]any {
+	cfg := make(map[string]any)
+	if len(env) > 0 {
+		envCopy := make(map[string]string, len(env))
+		for k, v := range env {
+			if v != "" {
+				envCopy[k] = v
+			}
+		}
+		if len(envCopy) > 0 {
+			cfg["shell_environment_policy"] = map[string]any{
+				"inherit": "all",
+				"set":     envCopy,
+			}
 		}
 	}
-	if len(envCopy) == 0 {
+	if mcp != nil && strings.TrimSpace(mcp.URL) != "" {
+		headers := map[string]string{}
+		if mcp.BearerToken != "" {
+			headers["Authorization"] = "Bearer " + mcp.BearerToken
+		}
+		if mcp.SessionKey != "" {
+			headers["X-CC-Bridge-Session-Key"] = mcp.SessionKey
+		}
+		if mcp.Workspace != "" {
+			headers["X-CC-Bridge-Workspace"] = mcp.Workspace
+		}
+		cfg["mcp_servers"] = map[string]any{
+			"cc_bridge": map[string]any{
+				"url":          mcp.URL,
+				"http_headers": headers,
+			},
+		}
+	}
+	if len(cfg) == 0 {
 		return nil
 	}
-	return map[string]any{
-		"shell_environment_policy": map[string]any{
-			"inherit": "all",
-			"set":     envCopy,
-		},
-	}
+	return cfg
 }
 
 func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, error) {
@@ -145,8 +192,12 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		effort = r.cfg.ReasoningEffort
 	}
 
-	envSig := envSignature(req.Env)
-	threadCfg := buildThreadEnvConfig(req.Env)
+	envSig := runtimeSignature(req.Env, req.MCPBridge)
+	threadCfg := buildThreadRuntimeConfig(req.Env, req.MCPBridge)
+	approvalPolicy := "never"
+	if req.Mode != types.ModeFull && req.OnApproval != nil {
+		approvalPolicy = "on-request"
+	}
 
 	var threadID string
 	if req.SessionID != "" {
@@ -165,7 +216,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 		resumeParams := map[string]any{
 			"threadId":       req.SessionID,
 			"cwd":            req.WorkDir,
-			"approvalPolicy": "never",
+			"approvalPolicy": approvalPolicy,
 			"sandbox":        sandboxMode,
 		}
 		if model != "" {
@@ -190,7 +241,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 	} else {
 		startParams := map[string]any{
 			"cwd":            req.WorkDir,
-			"approvalPolicy": "never",
+			"approvalPolicy": approvalPolicy,
 			"sandbox":        sandboxMode,
 		}
 		if model != "" {
@@ -218,7 +269,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 	}
 
 	// Register active turn subscriber BEFORE sending turn/start so no early notification is lost.
-	sub := client.registerTurn(threadID, req.Ephemeral)
+	sub := client.registerTurn(ctx, threadID, req.Ephemeral, req.OnApproval)
 
 	inputs := make([]map[string]any, 0, 1+len(req.Images))
 	inputs = append(inputs, map[string]any{
@@ -237,7 +288,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 	turnParams := map[string]any{
 		"threadId":       threadID,
 		"cwd":            req.WorkDir,
-		"approvalPolicy": "never",
+		"approvalPolicy": approvalPolicy,
 		"sandboxPolicy":  buildCodexSandboxPolicy(req.Mode, r.cfg.NetworkAccessEnabled()),
 		"input":          inputs,
 	}
@@ -414,8 +465,10 @@ type rpcResult struct {
 }
 
 type turnSub struct {
+	ctx        context.Context
 	threadID   string
 	ephemeral  bool
+	onApproval ApprovalFunc
 	events     chan types.Event
 	activityCh chan struct{}
 	doneCh     chan struct{}
@@ -429,10 +482,15 @@ type turnSub struct {
 	lastNonRetryEr  string
 }
 
-func newTurnSub(threadID string, ephemeral bool) *turnSub {
+func newTurnSub(ctx context.Context, threadID string, ephemeral bool, onApproval ApprovalFunc) *turnSub {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &turnSub{
+		ctx:        ctx,
 		threadID:   threadID,
 		ephemeral:  ephemeral,
+		onApproval: onApproval,
 		events:     make(chan types.Event, 128),
 		activityCh: make(chan struct{}, 1),
 		doneCh:     make(chan struct{}),
@@ -716,8 +774,8 @@ func (c *codexClient) call(ctx context.Context, method string, params any, out a
 	}
 }
 
-func (c *codexClient) registerTurn(threadID string, ephemeral bool) *turnSub {
-	sub := newTurnSub(threadID, ephemeral)
+func (c *codexClient) registerTurn(ctx context.Context, threadID string, ephemeral bool, onApproval ApprovalFunc) *turnSub {
+	sub := newTurnSub(ctx, threadID, ephemeral, onApproval)
 	c.turnsMu.Lock()
 	c.turns[threadID] = sub
 	c.turnsMu.Unlock()
@@ -881,25 +939,92 @@ func (c *codexClient) handleEOF() {
 }
 
 func (c *codexClient) handleServerRequest(env rpcEnvelope) {
-	// With approvalPolicy="never", server requests shouldn't fire. If any do, decline cleanly.
-	var result any
+	idCopy := append(json.RawMessage(nil), (*env.ID)...)
+	paramsCopy := append(json.RawMessage(nil), env.Params...)
+
 	switch env.Method {
-	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-		result = map[string]any{"decision": "decline"}
+	case "item/commandExecution/requestApproval",
+		"item/fileChange/requestApproval",
+		"item/permissions/requestApproval",
+		"mcpServer/elicitation/request":
+		go c.resolveApprovalRequest(idCopy, env.Method, paramsCopy)
+		return
 	default:
 		_ = c.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
-			"id":      json.RawMessage(*env.ID),
+			"id":      idCopy,
 			"error": map[string]any{
 				"code":    -32601,
-				"message": "unsupported server request in headless bridge: " + env.Method,
+				"message": "unsupported server request in bridge: " + env.Method,
 			},
 		})
-		return
 	}
+}
+
+func (c *codexClient) resolveApprovalRequest(reqID json.RawMessage, method string, rawParams json.RawMessage) {
+	var p struct {
+		ThreadID    string `json:"threadId"`
+		Command     string `json:"command"`
+		Reason      string `json:"reason"`
+		Cwd         string `json:"cwd"`
+		Description string `json:"description"`
+		Message     string `json:"message"`
+		ServerName  string `json:"serverName"`
+	}
+	_ = json.Unmarshal(rawParams, &p)
+
+	sub := c.getTurn(p.ThreadID)
+	decisionStr := "decline"
+	if sub != nil && sub.onApproval != nil {
+		sub.touch()
+		toolName := method
+		summary := strings.TrimSpace(p.Command)
+		switch method {
+		case "item/commandExecution/requestApproval":
+			toolName = "commandExecution"
+			if summary == "" {
+				summary = strings.TrimSpace(p.Description)
+			}
+		case "item/fileChange/requestApproval":
+			toolName = "fileChange"
+			if summary == "" {
+				summary = strings.TrimSpace(p.Reason)
+			}
+		case "item/permissions/requestApproval":
+			toolName = "permissions"
+			summary = strings.TrimSpace(p.Reason)
+		case "mcpServer/elicitation/request":
+			toolName = "mcp:" + p.ServerName
+			summary = strings.TrimSpace(p.Message)
+		}
+		if summary == "" {
+			summary = string(rawParams)
+		}
+		dec, err := sub.onApproval(sub.ctx, ApprovalRequest{
+			ToolName: toolName,
+			Summary:  summary,
+			RawInput: string(rawParams),
+		})
+		sub.touch()
+		if err == nil && dec.Allow {
+			decisionStr = "accept"
+		}
+	}
+
+	var result any
+	if method == "mcpServer/elicitation/request" {
+		action := "decline"
+		if decisionStr == "accept" {
+			action = "accept"
+		}
+		result = map[string]any{"action": action}
+	} else {
+		result = map[string]any{"decision": decisionStr}
+	}
+
 	_ = c.writeJSON(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      json.RawMessage(*env.ID),
+		"id":      reqID,
 		"result":  result,
 	})
 }

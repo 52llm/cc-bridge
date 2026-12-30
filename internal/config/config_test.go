@@ -72,8 +72,11 @@ mode = "ws"
 	if cfg.Bridge.DataDir != filepath.Clean(dataDir) {
 		t.Fatalf("Bridge.DataDir = %q, want %q", cfg.Bridge.DataDir, filepath.Clean(dataDir))
 	}
-	if cfg.Bridge.BotTitle != "Ops Assistant" || !cfg.Bridge.SteerOnBusy {
-		t.Fatalf("Bridge section mismatch: %+v", cfg.Bridge)
+	if cfg.Bridge.BotTitle != "Ops Assistant" || cfg.Bridge.EffectiveSteerMode() != "always" {
+		t.Fatalf("Bridge section mismatch: %+v steer_mode=%q", cfg.Bridge, cfg.Bridge.EffectiveSteerMode())
+	}
+	if cfg.Cron.MisfireGraceSec != 300 {
+		t.Fatalf("expected default Cron.MisfireGraceSec=300, got %d", cfg.Cron.MisfireGraceSec)
 	}
 	if !cfg.Codex.NetworkAccessEnabled() {
 		t.Fatalf("expected Codex.NetworkAccessEnabled() default true")

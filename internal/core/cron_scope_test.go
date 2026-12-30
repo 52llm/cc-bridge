@@ -2,14 +2,16 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/52llm/cc-bridge/internal/config"
-	"github.com/52llm/cc-bridge/internal/cron"
+	"github.com/52llm/cc-bridge/internal/harness"
 	"github.com/52llm/cc-bridge/internal/store"
 	"github.com/52llm/cc-bridge/internal/types"
 )
@@ -43,7 +45,7 @@ func TestCronScopeIsolationForNonAdminUsers(t *testing.T) {
 		store:       st,
 		activeTurns: make(map[string]*activeRun),
 	}
-	eng.scheduler = cron.NewScheduler(st, nil)
+	eng.initCron()
 
 	ipc, err := NewIPCServer(filepath.Join(tmp, "cc-bridge.sock"), eng)
 	if err != nil {
@@ -181,14 +183,157 @@ func TestCronScopeIsolationForNonAdminUsers(t *testing.T) {
 		}
 	}
 
-	// 8. Slash command scope helper check.
-	if !eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", addResp.Job) {
+	// 8. Slash command scope helper check (unified cron.Service policy).
+	u1Scope := eng.cronSlashScope("ou_u1", "feishu:oc_u1", false)
+	adminScope := eng.cronSlashScope("ou_admin", "feishu:oc_any", true)
+	if !eng.cron.svc.CanAccess(u1Scope, addResp.Job) {
 		t.Fatalf("user should manage own chat job")
 	}
-	if eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", adminJob) || eng.canManageCronJob("ou_u1", false, "feishu:oc_u1", otherUserJob) {
+	if eng.cron.svc.CanAccess(u1Scope, adminJob) || eng.cron.svc.CanAccess(u1Scope, otherUserJob) {
 		t.Fatalf("user must NOT manage admin or other chat jobs")
 	}
-	if !eng.canManageCronJob("ou_admin", true, "feishu:oc_any", otherUserJob) {
+	if !eng.cron.svc.CanAccess(adminScope, otherUserJob) {
 		t.Fatalf("admin should manage all jobs")
+	}
+}
+
+type fakeRunner struct {
+	replyText string
+	lastReq   harness.TurnReq
+}
+
+func (f *fakeRunner) Name() string { return "codex" }
+func (f *fakeRunner) Capabilities() harness.Capabilities {
+	return harness.Capabilities{Steer: true, ToolStream: true, Resume: true}
+}
+func (f *fakeRunner) Close() error { return nil }
+func (f *fakeRunner) StartTurn(_ context.Context, req harness.TurnReq) (*harness.TurnHandle, error) {
+	f.lastReq = req
+	ch := make(chan types.Event, 2)
+	ch <- types.Event{Kind: types.EventDone, SessionID: "th_stateless", Text: f.replyText}
+	close(ch)
+	return &harness.TurnHandle{Events: ch}, nil
+}
+
+func TestCronPluginDisabledIsPureBridge(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	disabled := false
+	fp := &fakePlatform{}
+	cfg := &config.Config{
+		Bridge: config.BridgeConfig{
+			DataDir:           tmp,
+			BotTitle:          "Bot",
+			DefaultAgent:      "codex",
+			DefaultWorkspace:  "main",
+			MaxConcurrentRuns: 2,
+		},
+		Cron: config.CronConfig{Enabled: &disabled},
+		Workspaces: map[string]config.WorkspaceConfig{
+			"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "ws"},
+		},
+	}
+	eng, err := NewEngine(cfg, st, fp)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	if eng.cronEnabled() {
+		t.Fatalf("expected cronEnabled=false when [cron] enabled=false")
+	}
+
+	// IPC cron route returns 404 when disabled.
+	req := httptest.NewRequest(http.MethodGet, "/v1/cron/list", nil)
+	req.Header.Set("X-CC-Bridge-Token", eng.ipc.TokenFor(true))
+	rec := httptest.NewRecorder()
+	eng.ipc.server.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on /v1/cron/list when cron disabled, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// /help omits /cron and /cron replies disabled notice.
+	target := types.Target{Platform: "feishu", ChatID: "oc_1"}
+	eng.handleSlashCommand(types.InboundMsg{Text: "/help", SenderID: "ou_1"}, "feishu:oc_1", target, true)
+	if len(fp.sent) == 0 || strings.Contains(fp.sent[0].Markdown, "/cron") {
+		t.Fatalf("expected /help to omit /cron when disabled, got %+v", fp.sent)
+	}
+	eng.handleSlashCommand(types.InboundMsg{Text: "/cron list", SenderID: "ou_1"}, "feishu:oc_1", target, true)
+	if len(fp.sent) < 2 || !strings.Contains(fp.sent[1].Markdown, "禁用") {
+		t.Fatalf("expected /cron disabled notice, got %+v", fp.sent)
+	}
+
+	// Prompt stays objective without implicit cron prose.
+	prompt := eng.buildUserPrompt(types.InboundMsg{Platform: "feishu", SenderID: "ou_1", ChatID: "oc_1", ChatType: "p2p", Text: "hi"}, "feishu:oc_1", cfg.Workspaces["main"], "", nil)
+	if strings.Contains(prompt, "cc-bridge cron") {
+		t.Fatalf("expected prompt to omit cron CLI prose, got %q", prompt)
+	}
+}
+
+func TestCronTriggerUsesUnifiedStatelessExecutionPipeline(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	fp := &fakePlatform{}
+	cfg := &config.Config{
+		Bridge: config.BridgeConfig{
+			DataDir:           tmp,
+			BotTitle:          "Bot",
+			DefaultAgent:      "codex",
+			DefaultWorkspace:  "main",
+			MaxConcurrentRuns: 2,
+		},
+		Workspaces: map[string]config.WorkspaceConfig{
+			"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "ws"},
+		},
+	}
+	eng, err := NewEngine(cfg, st, fp)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+
+	fr := &fakeRunner{replyText: "NO_ALERT"}
+	eng.runners["codex"] = fr
+
+	job := types.CronJob{
+		ID:          "job_silent",
+		Name:        "健康检查",
+		Workspace:   "main",
+		Agent:       "codex",
+		OwnerID:     "ou_1",
+		Prompt:      "检查状态",
+		TargetIMKey: "feishu:oc_1",
+	}
+
+	// 1. Silent sentinel suppresses message delivery and records silent turn trace.
+	_, sentID, err := eng.executeCronTrigger(context.Background(), job)
+	if err != nil {
+		t.Fatalf("silent cron trigger err: %v", err)
+	}
+	if sentID != "" || len(fp.sent) != 0 {
+		t.Fatalf("expected NO_ALERT to suppress send, got sentID=%q sent=%d", sentID, len(fp.sent))
+	}
+	if !fr.lastReq.Ephemeral || fr.lastReq.SessionID != "" {
+		t.Fatalf("expected stateless ephemeral turn req, got %+v", fr.lastReq)
+	}
+	if fr.lastReq.Env["CC_BRIDGE_TRIGGER"] != "cron" || fr.lastReq.Env["CC_BRIDGE_CRON_JOB_ID"] != "job_silent" {
+		t.Fatalf("expected cron trigger env vars, got %+v", fr.lastReq.Env)
+	}
+
+	// 2. Real alert sends card through unified pipeline.
+	fr.replyText = "发现 1 项异常"
+	summary, sentID, err := eng.executeCronTrigger(context.Background(), job)
+	if err != nil {
+		t.Fatalf("alert cron trigger err: %v", err)
+	}
+	if sentID == "" || len(fp.sent) != 1 || !strings.Contains(summary, "发现 1 项异常") {
+		t.Fatalf("expected alert to be sent, got sentID=%q summary=%q sent=%+v", sentID, summary, fp.sent)
 	}
 }

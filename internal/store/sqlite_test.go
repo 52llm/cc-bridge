@@ -5,12 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/52llm/cc-bridge/internal/types"
 )
 
-func TestStoreSessionsTurnsAndCron(t *testing.T) {
+func TestStoreSessionsCronAndOutbound(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "cc-bridge.db")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -18,11 +17,11 @@ func TestStoreSessionsTurnsAndCron(t *testing.T) {
 	}
 	defer st.Close()
 
-	sess1, err := st.CreateSession("feishu:oc_chat1", "demo", "codex", "gpt-6.2-sol", types.ModeWorkspace)
+	sess1, err := st.CreateSession("feishu:oc_chat1", "demo", "codex")
 	if err != nil {
 		t.Fatalf("CreateSession chat1: %v", err)
 	}
-	sess2, err := st.CreateSession("feishu:oc_chat2", "demo", "codex", "gpt-6.2-sol", types.ModeWorkspace)
+	sess2, err := st.CreateSession("feishu:oc_chat2", "demo", "codex")
 	if err != nil {
 		t.Fatalf("CreateSession chat2: %v", err)
 	}
@@ -42,12 +41,19 @@ func TestStoreSessionsTurnsAndCron(t *testing.T) {
 		t.Fatalf("chat2 session mismatch: %+v", got2)
 	}
 
-	// Turns chronological order
-	_ = st.AppendTurn(sess1.ID, "feishu:oc_chat1", "demo", "codex", "Q1", "A1")
-	_ = st.AppendTurn(sess1.ID, "feishu:oc_chat1", "demo", "codex", "Q2", "A2")
-	turns, err := st.RecentTurns("feishu:oc_chat1", "demo", 5)
-	if err != nil || len(turns) != 2 || turns[0].UserText != "Q1" || turns[1].UserText != "Q2" {
-		t.Fatalf("RecentTurns unexpected: %+v err=%v", turns, err)
+	// Switching agent preserves previous agent's session for later reactivation.
+	claudeSess, err := st.CreateSession("feishu:oc_chat1", "demo", "claude")
+	if err != nil {
+		t.Fatalf("CreateSession claude: %v", err)
+	}
+	if found, _ := st.FindLatestSessionByAgent("feishu:oc_chat1", "demo", "codex"); found == nil || found.ID != sess1.ID {
+		t.Fatalf("FindLatestSessionByAgent codex mismatch: %+v", found)
+	}
+	if err := st.ActivateSession(sess1); err != nil {
+		t.Fatalf("ActivateSession: %v", err)
+	}
+	if active, _ := st.GetActiveSession("feishu:oc_chat1", "demo"); active == nil || active.ID != sess1.ID || active.ID == claudeSess.ID {
+		t.Fatalf("expected reactivated codex session, got %+v", active)
 	}
 
 	// Cron CRUD
@@ -78,6 +84,20 @@ func TestStoreSessionsTurnsAndCron(t *testing.T) {
 		t.Fatalf("expected delete true")
 	}
 
+	// Outbound message persistence for quote restoration
+	if err := st.SaveOutboundMessage(types.OutboundRecord{
+		MessageID: "om_123",
+		IMKey:     "feishu:oc_chat1",
+		Title:     "告警卡片",
+		Body:      "余额不足",
+	}); err != nil {
+		t.Fatalf("SaveOutboundMessage: %v", err)
+	}
+	rec, err := st.GetOutboundMessage("om_123")
+	if err != nil || rec == nil || rec.Title != "告警卡片" || rec.Body != "余额不足" {
+		t.Fatalf("GetOutboundMessage unexpected: %+v err=%v", rec, err)
+	}
+
 	// Verify DB file permission is restricted (0600)
 	fi, err := os.Stat(dbPath)
 	if err != nil {
@@ -88,9 +108,9 @@ func TestStoreSessionsTurnsAndCron(t *testing.T) {
 	}
 }
 
-func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
+func TestLegacyDBCompatibility(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
-	// Simulate an older DB with legacy profile column and without effort / owner_id columns.
+	// Simulate an older DB with legacy columns (profile/model/mode/effort) and missing cron_jobs columns.
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open legacy db: %v", err)
@@ -122,16 +142,6 @@ func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 		enabled INTEGER NOT NULL DEFAULT 1,
 		last_run_at TEXT NOT NULL DEFAULT '',
 		last_status TEXT NOT NULL DEFAULT ''
-	);
-	CREATE TABLE turns (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		session_id TEXT NOT NULL,
-		im_key TEXT NOT NULL,
-		workspace TEXT NOT NULL,
-		agent TEXT NOT NULL,
-		user_text TEXT NOT NULL,
-		assistant_text TEXT NOT NULL,
-		created_at TEXT NOT NULL
 	);`)
 	if err != nil {
 		t.Fatalf("create legacy tables: %v", err)
@@ -144,19 +154,10 @@ func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 	}
 	defer st.Close()
 
-	codexSess, err := st.CreateSession("feishu:oc_1", "demo", "codex", "m1", types.ModeWorkspace)
-	if err != nil {
-		t.Fatalf("create codex session: %v", err)
-	}
-	if err := st.UpdateSessionEffort(codexSess.ID, "medium"); err != nil {
-		t.Fatalf("UpdateSessionEffort: %v", err)
-	}
-	got, _ := st.GetSessionByID(codexSess.ID)
-	if got == nil || got.Effort != "medium" {
-		t.Fatalf("expected effort=medium, got %+v", got)
+	if _, err := st.CreateSession("feishu:oc_1", "demo", "codex"); err != nil {
+		t.Fatalf("create session on legacy db: %v", err)
 	}
 
-	// Verify migrated cron_jobs accepts owner_id
 	job, err := st.UpsertCronJob(types.CronJob{
 		Name:        "legacy-test",
 		Expr:        "0 8 * * *",
@@ -166,112 +167,9 @@ func TestLegacyMigrationAndCrossEngineDeltaTurns(t *testing.T) {
 		Prompt:      "ping",
 		TargetIMKey: "feishu:oc_1",
 		Enabled:     true,
+		MaxRuns:     3,
 	})
-	if err != nil || job.OwnerID != "ou_u1" {
+	if err != nil || job.OwnerID != "ou_u1" || job.MaxRuns != 3 {
 		t.Fatalf("UpsertCronJob on migrated db failed: %+v err=%v", job, err)
-	}
-
-	// Simulate A (codex) -> B (claude) -> A (codex)
-	_ = st.AppendTurn(codexSess.ID, "feishu:oc_1", "demo", "codex", "codex Q1", "codex A1")
-	claudeSess, _ := st.CreateSession("feishu:oc_1", "demo", "claude", "", types.ModeWorkspace)
-
-	deltaForB, err := st.RecentForeignTurnsAfterSession(claudeSess.ID, "feishu:oc_1", "demo", 5)
-	if err != nil || len(deltaForB) != 1 || deltaForB[0].UserText != "codex Q1" {
-		t.Fatalf("deltaForB unexpected: %+v err=%v", deltaForB, err)
-	}
-
-	_ = st.AppendTurn(claudeSess.ID, "feishu:oc_1", "demo", "claude", "claude Q2", "claude A2")
-	_ = st.AppendTurn(claudeSess.ID, "feishu:oc_1", "demo", "claude", "claude Q3", "claude A3")
-
-	deltaForA, err := st.RecentForeignTurnsAfterSession(codexSess.ID, "feishu:oc_1", "demo", 5)
-	if err != nil || len(deltaForA) != 2 || deltaForA[0].UserText != "claude Q2" || deltaForA[1].UserText != "claude Q3" {
-		t.Fatalf("deltaForA unexpected: %+v err=%v", deltaForA, err)
-	}
-
-	_ = st.AppendTurn(codexSess.ID, "feishu:oc_1", "demo", "codex", "codex Q4", "codex A4")
-	deltaEmpty, err := st.RecentForeignTurnsAfterSession(codexSess.ID, "feishu:oc_1", "demo", 5)
-	if err != nil || len(deltaEmpty) != 0 {
-		t.Fatalf("expected empty delta after same-engine turn, got %+v err=%v", deltaEmpty, err)
-	}
-
-	// Structured turn records: error & cron turns should be queryable via QueryTurns
-	// but excluded from interactive RecentTurns context resumption.
-	now := time.Now().UTC()
-	if err := st.AppendTurnRecord(types.Turn{
-		SessionID:     codexSess.ID,
-		IMKey:         "feishu:oc_1",
-		Workspace:     "demo",
-		Agent:         "codex",
-		SenderID:      "ou_u1",
-		Trigger:       "im",
-		Status:        "error",
-		DurationMs:    1230,
-		InputTokens:   500,
-		CachedTokens:  200,
-		OutputTokens:  50,
-		ToolCalls:     []types.ToolCall{{Name: "Bash", Status: "done"}},
-		ErrorText:     "timeout",
-		UserText:      "broken query",
-		AssistantText: "",
-		CreatedAt:     now,
-	}); err != nil {
-		t.Fatalf("AppendTurnRecord error turn: %v", err)
-	}
-	if err := st.AppendTurnRecord(types.Turn{
-		SessionID:     "cron:job1",
-		IMKey:         "feishu:oc_1",
-		Workspace:     "demo",
-		Agent:         "claude",
-		SenderID:      "ou_u1",
-		Trigger:       "cron",
-		Status:        "ok",
-		DurationMs:    840,
-		ToolCalls:     []types.ToolCall{{Name: "Read", Status: "done"}, {Name: "Bash", Status: "done"}},
-		UserText:      "daily check",
-		AssistantText: "all green",
-		CreatedAt:     now.Add(time.Second),
-	}); err != nil {
-		t.Fatalf("AppendTurnRecord cron turn: %v", err)
-	}
-
-	recentIM, err := st.RecentTurns("feishu:oc_1", "demo", 10)
-	if err != nil {
-		t.Fatalf("RecentTurns: %v", err)
-	}
-	for _, rt := range recentIM {
-		if rt.Trigger != "im" || rt.Status != "ok" {
-			t.Fatalf("RecentTurns leaked non-im or failed turn: %+v", rt)
-		}
-	}
-
-	ro, err := OpenReadOnly(dbPath)
-	if err != nil {
-		t.Fatalf("OpenReadOnly: %v", err)
-	}
-	defer ro.Close()
-
-	cronTurns, err := ro.QueryTurns(TurnFilter{Workspace: "demo", Trigger: "cron", Limit: 10})
-	if err != nil || len(cronTurns) != 1 || len(cronTurns[0].ToolCalls) != 2 || cronTurns[0].DurationMs != 840 {
-		t.Fatalf("QueryTurns cron unexpected: %+v err=%v", cronTurns, err)
-	}
-	errTurns, err := ro.QueryTurns(TurnFilter{Status: "error", Limit: 10})
-	if err != nil || len(errTurns) != 1 || errTurns[0].ErrorText != "timeout" || errTurns[0].InputTokens != 500 {
-		t.Fatalf("QueryTurns error unexpected: %+v err=%v", errTurns, err)
-	}
-
-	// Card action audit
-	if err := st.AppendCardAction(types.CardActionAudit{
-		Operator:   "ou_admin",
-		ChatID:     "oc_1",
-		MessageID:  "om_1",
-		ActionType: "ws_use",
-		ToastType:  "success",
-		DurationMs: 12,
-	}); err != nil {
-		t.Fatalf("AppendCardAction: %v", err)
-	}
-	audits, err := ro.ListCardActions(5)
-	if err != nil || len(audits) != 1 || audits[0].ActionType != "ws_use" || audits[0].ToastType != "success" {
-		t.Fatalf("ListCardActions unexpected: %+v err=%v", audits, err)
 	}
 }

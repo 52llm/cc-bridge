@@ -16,7 +16,6 @@ type StreamResult struct {
 	FinalText   string
 	SentMsgID   string
 	Usage       *types.Usage
-	ToolCalls   []types.ToolCall
 	Suppressed  bool
 	Err         error
 	DeliveryErr error
@@ -26,7 +25,9 @@ type StreamResult struct {
 type RenderOptions struct {
 	Stream            bool
 	ShowTools         bool
-	AllowSilent       bool
+	StopRunKey        string
+	SuppressFinal     func(text string) bool
+	OnCardCreated     func(msgID string)
 	UpdateInterval    time.Duration
 	HeartbeatInterval time.Duration
 }
@@ -38,7 +39,9 @@ type StreamRenderer struct {
 	agentLabel        string
 	stream            bool
 	showTools         bool
-	allowSilent       bool
+	stopRunKey        string
+	suppressFinal     func(text string) bool
+	onCardCreated     func(msgID string)
 	updateInterval    time.Duration
 	heartbeatInterval time.Duration
 }
@@ -53,8 +56,8 @@ func NewStreamRenderer(platform im.Platform, target types.Target, title, agentLa
 		heartbeat = 5 * time.Second
 	}
 	stream := opts.Stream
-	if opts.AllowSilent {
-		// Suppress mid-turn progress cards so silent cron runs never emit orphan messages.
+	if opts.SuppressFinal != nil {
+		// Suppress mid-turn progress cards so suppressible runs never emit orphan messages.
 		stream = false
 	}
 	return &StreamRenderer{
@@ -64,7 +67,9 @@ func NewStreamRenderer(platform im.Platform, target types.Target, title, agentLa
 		agentLabel:        agentLabel,
 		stream:            stream,
 		showTools:         opts.ShowTools,
-		allowSilent:       opts.AllowSilent,
+		stopRunKey:        opts.StopRunKey,
+		suppressFinal:     opts.SuppressFinal,
+		onCardCreated:     opts.OnCardCreated,
 		updateInterval:    interval,
 		heartbeatInterval: heartbeat,
 	}
@@ -79,17 +84,6 @@ func formatElapsed(d time.Duration) string {
 		return fmt.Sprintf("%ds", sec)
 	}
 	return fmt.Sprintf("%dm%02ds", sec/60, sec%60)
-}
-
-func isSilentOutput(text string) bool {
-	cleaned := strings.Trim(strings.TrimSpace(text), "`\"' \t\r\n")
-	if cleaned == "" {
-		return true
-	}
-	return strings.EqualFold(cleaned, "NO_ALERT") ||
-		strings.EqualFold(cleaned, "[NO_ALERT]") ||
-		strings.EqualFold(cleaned, "SILENT") ||
-		strings.EqualFold(cleaned, "[SILENT]")
 }
 
 // Consume drains the harness event stream, throttles in-place Card 2.0 updates, and returns the final result.
@@ -107,11 +101,9 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		toolHistory     []string
 		activeTool      string
 		activeToolStart time.Time
-		toolCalls       []types.ToolCall
 	)
-	const maxRecordedToolCalls = 100
 
-	sendOrUpdate := func(md, template string, force bool, allowFallbackSend bool) error {
+	sendOrUpdate := func(md, template string, inFlight bool, toolSteps []string, force bool, allowFallbackSend bool) error {
 		if !force && !dirty {
 			return nil
 		}
@@ -119,9 +111,14 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 			return nil
 		}
 		msg := types.OutboundMsg{
-			Title:    r.title,
-			Markdown: md,
-			Template: template,
+			Title:     r.title,
+			Markdown:  md,
+			Template:  template,
+			Streaming: inFlight,
+			ToolSteps: toolSteps,
+		}
+		if inFlight {
+			msg.StopRunKey = r.stopRunKey
 		}
 		uCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -132,6 +129,9 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 				return err
 			}
 			cardMsgID = id
+			if r.onCardCreated != nil && id != "" {
+				r.onCardCreated(id)
+			}
 		} else {
 			if err := r.platform.Update(uCtx, cardMsgID, msg); err != nil {
 				log.Printf("[renderer] update card failed msg_id=%s: %v", cardMsgID, err)
@@ -145,6 +145,9 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 				}
 				if id != "" {
 					cardMsgID = id
+			if r.onCardCreated != nil && id != "" {
+				r.onCardCreated(id)
+			}
 				}
 			}
 		}
@@ -153,11 +156,27 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		return nil
 	}
 
-	buildProgressMarkdown := func() string {
+	buildProgress := func() (string, []string) {
 		var sb strings.Builder
 		toolElapsed := ""
 		if activeTool != "" && !activeToolStart.IsZero() {
 			toolElapsed = formatElapsed(time.Since(activeToolStart))
+		}
+		var steps []string
+		if r.showTools && len(toolHistory) > 0 {
+			startIdx := 0
+			if len(toolHistory) > 12 {
+				startIdx = len(toolHistory) - 12
+			}
+			slice := toolHistory[startIdx:]
+			steps = make([]string, len(slice))
+			for i, item := range slice {
+				if i == len(slice)-1 && toolElapsed != "" && strings.HasPrefix(item, "⏳ ") {
+					steps[i] = item + "（" + toolElapsed + "）"
+				} else {
+					steps[i] = item
+				}
+			}
 		}
 		if textBuf.Len() > 0 {
 			sb.WriteString(textBuf.String())
@@ -174,7 +193,7 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 			} else {
 				sb.WriteString("\n\n*▌ 生成中…*")
 			}
-			return sb.String()
+			return sb.String(), steps
 		}
 		totalElapsed := formatElapsed(time.Since(start))
 		if totalElapsed != "" {
@@ -182,25 +201,16 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		} else {
 			sb.WriteString("⏳ **正在分析处理中…**\n")
 		}
-		if r.showTools && len(toolHistory) > 0 {
+		if r.showTools && len(steps) > 0 && len(steps) < 3 {
 			sb.WriteByte('\n')
-			startIdx := 0
-			if len(toolHistory) > 5 {
-				startIdx = len(toolHistory) - 5
-			}
-			slice := toolHistory[startIdx:]
-			for i, item := range slice {
+			for _, item := range steps {
 				sb.WriteString("- ")
 				sb.WriteString(item)
-				if i == len(slice)-1 && toolElapsed != "" && strings.HasPrefix(item, "⏳ ") {
-					sb.WriteString("（")
-					sb.WriteString(toolElapsed)
-					sb.WriteString("）")
-				}
 				sb.WriteByte('\n')
 			}
+			return sb.String(), nil
 		}
-		return sb.String()
+		return sb.String(), steps
 	}
 
 	var (
@@ -235,38 +245,11 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 				if r.stream {
 					dirty = true
 					if cardMsgID == "" || time.Since(lastFlush) >= r.updateInterval {
-						_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
+						md, steps := buildProgress()
+						_ = sendOrUpdate(md, "wathet", true, steps, true, false)
 					}
 				}
 			case types.EventTool:
-				if name := strings.TrimSpace(ev.ToolName); name != "" {
-					switch ev.ToolState {
-					case "start":
-						if len(toolCalls) < maxRecordedToolCalls {
-							toolCalls = append(toolCalls, types.ToolCall{Name: name, Status: "started"})
-						}
-					case "done":
-						matched := false
-						for i := len(toolCalls) - 1; i >= 0; i-- {
-							if toolCalls[i].Name == name && toolCalls[i].Status == "started" {
-								toolCalls[i].Status = "done"
-								matched = true
-								break
-							}
-						}
-						if !matched && len(toolCalls) < maxRecordedToolCalls {
-							toolCalls = append(toolCalls, types.ToolCall{Name: name, Status: "done"})
-						}
-					default:
-						if len(toolCalls) < maxRecordedToolCalls {
-							st := strings.TrimSpace(ev.ToolState)
-							if st == "" {
-								st = "info"
-							}
-							toolCalls = append(toolCalls, types.ToolCall{Name: name, Status: st})
-						}
-					}
-				}
 				if r.stream && r.showTools {
 					switch ev.ToolState {
 					case "start":
@@ -287,7 +270,8 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 					}
 					dirty = true
 					if cardMsgID == "" || time.Since(lastFlush) >= r.updateInterval {
-						_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
+						md, steps := buildProgress()
+						_ = sendOrUpdate(md, "wathet", true, steps, true, false)
 					}
 				}
 			case types.EventUsage:
@@ -310,13 +294,16 @@ func (r *StreamRenderer) Consume(ctx context.Context, events <-chan types.Event)
 		case <-initialC:
 			if cardMsgID == "" {
 				dirty = true
-				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
+				md, steps := buildProgress()
+				_ = sendOrUpdate(md, "wathet", true, steps, true, false)
 			}
 		case <-tickerC:
 			if dirty {
-				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", false, false)
+				md, steps := buildProgress()
+				_ = sendOrUpdate(md, "wathet", true, steps, false, false)
 			} else if cardMsgID != "" && time.Since(lastFlush) >= r.heartbeatInterval {
-				_ = sendOrUpdate(buildProgressMarkdown(), "wathet", true, false)
+				md, steps := buildProgress()
+				_ = sendOrUpdate(md, "wathet", true, steps, true, false)
 			}
 		case <-ctx.Done():
 			finalErr = ctx.Err()
@@ -334,30 +321,28 @@ FINISH:
 		var deliveryErr error
 		if strings.Contains(finalErr.Error(), "已中断") {
 			body += "⏹ **任务已中断**"
-			deliveryErr = sendOrUpdate(body, "grey", true, true)
+			deliveryErr = sendOrUpdate(body, "grey", false, nil, true, true)
 		} else {
 			body += fmt.Sprintf("⚠️ **执行异常**：%s", finalErr.Error())
-			deliveryErr = sendOrUpdate(body, "red", true, true)
+			deliveryErr = sendOrUpdate(body, "red", false, nil, true, true)
 		}
 		return StreamResult{
 			SessionID:   sessionID,
 			FinalText:   finalText,
 			SentMsgID:   cardMsgID,
 			Usage:       lastUsage,
-			ToolCalls:   toolCalls,
 			Err:         finalErr,
 			DeliveryErr: deliveryErr,
 			Duration:    dur,
 		}
 	}
 
-	if r.allowSilent && isSilentOutput(finalText) {
+	if r.suppressFinal != nil && r.suppressFinal(finalText) {
 		return StreamResult{
 			SessionID:  sessionID,
 			FinalText:  finalText,
 			SentMsgID:  cardMsgID,
 			Usage:      lastUsage,
-			ToolCalls:  toolCalls,
 			Suppressed: true,
 			Duration:   dur,
 		}
@@ -383,14 +368,13 @@ FINISH:
 			hint,
 		)
 	}
-	deliveryErr := sendOrUpdate(finalText+footer, "blue", true, true)
+	deliveryErr := sendOrUpdate(finalText+footer, "blue", false, nil, true, true)
 
 	return StreamResult{
 		SessionID:   sessionID,
 		FinalText:   finalText,
 		SentMsgID:   cardMsgID,
 		Usage:       lastUsage,
-		ToolCalls:   toolCalls,
 		DeliveryErr: deliveryErr,
 		Duration:    dur,
 	}

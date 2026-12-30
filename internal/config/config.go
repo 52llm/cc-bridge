@@ -14,27 +14,69 @@ import (
 
 type Config struct {
 	Bridge     BridgeConfig               `toml:"bridge"`
+	Cron       CronConfig                 `toml:"cron"`
 	IM         IMConfig                   `toml:"im"`
 	Codex      CodexConfig                `toml:"codex"`
 	Claude     ClaudeConfig               `toml:"claude"`
+	ACP        map[string]ACPConfig       `toml:"acp"`
 	Hooks      HooksConfig                `toml:"hooks"`
 	Workspaces map[string]WorkspaceConfig `toml:"workspaces"`
 }
 
+type ACPConfig struct {
+	Name    string            `toml:"-"`
+	Command []string          `toml:"command"`
+	Env     map[string]string `toml:"env"`
+}
+
+type CronConfig struct {
+	Enabled         *bool `toml:"enabled"`
+	MisfireGraceSec int   `toml:"misfire_grace_sec"`
+}
+
+func (c CronConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
 type BridgeConfig struct {
 	DataDir             string `toml:"data_dir"`
-	GlobalSkillsDir     string `toml:"global_skills_dir"`
 	BotTitle            string `toml:"bot_title"`
 	IdleTimeoutSec      int    `toml:"idle_timeout_sec"`
 	MaxTimeoutSec       int    `toml:"max_timeout_sec"`
 	MaxConcurrentRuns   int    `toml:"max_concurrent_runs"`
 	DefaultAgent        string `toml:"default_agent"`
 	DefaultWorkspace    string `toml:"default_workspace"`
-	SteerOnBusy         bool   `toml:"steer_on_busy"`
+	SteerMode           string `toml:"steer_mode"` // "quote" (default) | "always" | "off"
+	SteerOnBusy         *bool  `toml:"steer_on_busy"`
 	Stream              *bool  `toml:"stream"`
 	ShowTools           *bool  `toml:"show_tools"`
 	CardUpdateIntervalM int    `toml:"card_update_interval_ms"`
-	PromptPreamble      string `toml:"prompt_preamble"`
+	MCPBridge           *bool  `toml:"mcp_bridge"`           // Expose local MCP Streamable HTTP bridge tools (default true)
+	InteractiveApproval bool   `toml:"interactive_approval"` // Prompt Feishu approval card for non-full modes
+}
+
+func (b BridgeConfig) MCPBridgeEnabled() bool {
+	if b.MCPBridge == nil {
+		return true
+	}
+	return *b.MCPBridge
+}
+
+func (b BridgeConfig) EffectiveSteerMode() string {
+	switch strings.ToLower(strings.TrimSpace(b.SteerMode)) {
+	case "quote", "always", "off":
+		return strings.ToLower(strings.TrimSpace(b.SteerMode))
+	}
+	if b.SteerOnBusy != nil {
+		if *b.SteerOnBusy {
+			return "always"
+		}
+		return "off"
+	}
+	return "quote"
 }
 
 func (b BridgeConfig) StreamEnabled() bool {
@@ -62,6 +104,8 @@ type FeishuConfig struct {
 	AdminUsers            []string `toml:"admin_users"`
 	RequireMentionInGroup *bool    `toml:"require_mention_in_group"`
 	ThreadIsolation       bool     `toml:"thread_isolation"`
+	CoalesceWindowMs      *int     `toml:"coalesce_window_ms"`
+	ImageStageTimeoutSec  *int     `toml:"image_stage_timeout_sec"`
 	AckEmoji              string   `toml:"ack_emoji"`
 }
 
@@ -70,6 +114,26 @@ func (f FeishuConfig) RequireMentionInGroupEnabled() bool {
 		return true
 	}
 	return *f.RequireMentionInGroup
+}
+
+func (f FeishuConfig) EffectiveCoalesceWindowMs() int {
+	if f.CoalesceWindowMs == nil {
+		return 800
+	}
+	if *f.CoalesceWindowMs < 0 {
+		return 0
+	}
+	return *f.CoalesceWindowMs
+}
+
+func (f FeishuConfig) EffectiveImageStageTimeoutSec() int {
+	if f.ImageStageTimeoutSec == nil {
+		return 15
+	}
+	if *f.ImageStageTimeoutSec < 0 {
+		return 0
+	}
+	return *f.ImageStageTimeoutSec
 }
 
 type CodexConfig struct {
@@ -103,7 +167,6 @@ type HooksConfig struct {
 
 type WorkspaceConfig struct {
 	Name  string `toml:"-"`
-	Group string `toml:"group"`
 	Path  string `toml:"path"`
 	Agent string `toml:"agent"`
 	Model string `toml:"model"`
@@ -195,11 +258,6 @@ func (c *Config) normalizeAndValidate() error {
 		c.Bridge.DataDir = "~/.cc-bridge"
 	}
 	c.Bridge.DataDir = ExpandPath(c.Bridge.DataDir)
-	if c.Bridge.GlobalSkillsDir == "" {
-		c.Bridge.GlobalSkillsDir = filepath.Join(c.Bridge.DataDir, "skills")
-	} else {
-		c.Bridge.GlobalSkillsDir = ExpandPath(c.Bridge.GlobalSkillsDir)
-	}
 	if c.Bridge.BotTitle == "" {
 		c.Bridge.BotTitle = "CC Bridge"
 	}
@@ -217,6 +275,17 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	if c.Bridge.CardUpdateIntervalM <= 0 {
 		c.Bridge.CardUpdateIntervalM = 400
+	}
+	if raw := strings.ToLower(strings.TrimSpace(c.Bridge.SteerMode)); raw != "" {
+		switch raw {
+		case "quote", "always", "off":
+			c.Bridge.SteerMode = raw
+		default:
+			return fmt.Errorf("bridge.steer_mode %q invalid (want quote, always, or off)", c.Bridge.SteerMode)
+		}
+	}
+	if c.Cron.MisfireGraceSec <= 0 {
+		c.Cron.MisfireGraceSec = 300
 	}
 	if c.IM.Feishu.AckEmoji == "" {
 		c.IM.Feishu.AckEmoji = "OnIt"
@@ -238,6 +307,13 @@ func (c *Config) normalizeAndValidate() error {
 	if c.Hooks.CardActionWorkDir != "" {
 		c.Hooks.CardActionWorkDir = ExpandPath(c.Hooks.CardActionWorkDir)
 	}
+	for name, acpCfg := range c.ACP {
+		if len(acpCfg.Command) == 0 || strings.TrimSpace(acpCfg.Command[0]) == "" {
+			return fmt.Errorf("acp.%s: command must not be empty", name)
+		}
+		acpCfg.Name = name
+		c.ACP[name] = acpCfg
+	}
 
 	if len(c.Workspaces) == 0 {
 		return fmt.Errorf("at least one [workspaces.<name>] must be configured")
@@ -257,9 +333,6 @@ func (c *Config) normalizeAndValidate() error {
 		}
 		if _, ok := types.ParseAccessMode(ws.Mode); !ok {
 			return fmt.Errorf("workspace %q: invalid mode %q", name, ws.Mode)
-		}
-		if ws.Group == "" {
-			ws.Group = "default"
 		}
 		c.Workspaces[name] = ws
 	}
@@ -311,7 +384,7 @@ func (c *Config) IsUserAllowed(senderID string) bool {
 }
 
 // IsBridgeAdmin returns true if senderID may execute bridge-level admin operations
-// (/agent, /model, /effort, /mode, /ws, global /cron).
+// (/agent, global /cron).
 // When admin_users is empty, every allowed user is treated as a bridge admin (personal mode).
 func (c *Config) IsBridgeAdmin(senderID string) bool {
 	if !c.IsUserAllowed(senderID) {
