@@ -5,10 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/52llm/cc-bridge/internal/config"
+	"github.com/52llm/cc-bridge/internal/store"
+	"github.com/52llm/cc-bridge/internal/types"
 )
 
 func TestIPCStatusReportsActiveRunsAndAuth(t *testing.T) {
@@ -83,5 +86,46 @@ func TestIPCStatusReportsActiveRunsAndAuth(t *testing.T) {
 	ipc.handleStatus(badRec, badReq)
 	if badRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for bad token, got %d", badRec.Code)
+	}
+}
+
+func TestModelCommandRejectsAccessModeNames(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	fp := &fakePlatform{}
+	eng := &Engine{
+		cfg: &config.Config{
+			Bridge: config.BridgeConfig{
+				DataDir:          tmp,
+				BotTitle:         "bot",
+				DefaultAgent:     "codex",
+				DefaultWorkspace: "main",
+			},
+			Workspaces: map[string]config.WorkspaceConfig{
+				"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "full"},
+			},
+		},
+		store:       st,
+		platform:    fp,
+		activeTurns: make(map[string]*activeRun),
+	}
+
+	target := types.Target{Platform: "feishu", ChatID: "oc_1"}
+	eng.handleSlashCommand(types.InboundMsg{Text: "/model full"}, "feishu:oc_1", target, true)
+
+	if len(fp.sent) != 1 || !strings.Contains(fp.sent[0].Markdown, "/mode full") {
+		t.Fatalf("expected /mode hint reply, got %+v", fp.sent)
+	}
+	sess, err := st.GetActiveSession("feishu:oc_1", "main")
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if sess != nil && sess.Model == "full" {
+		t.Fatalf("expected model NOT to be set to 'full', got %+v", sess)
 	}
 }

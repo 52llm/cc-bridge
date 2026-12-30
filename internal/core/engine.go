@@ -892,6 +892,10 @@ func (e *Engine) handleSlashCommand(msg types.InboundMsg, imKey string, target t
 			return
 		}
 		m := args[0]
+		if _, isMode := types.ParseAccessMode(strings.ToLower(m)); isMode {
+			e.replySimple(target, e.cfg.Bridge.BotTitle, fmt.Sprintf("`%s` 是权限模式而非模型名；如需切换权限模式请使用 `/mode %s`。", m, strings.ToLower(m)), "orange")
+			return
+		}
 		if strings.EqualFold(m, "default") {
 			m = ""
 		}
