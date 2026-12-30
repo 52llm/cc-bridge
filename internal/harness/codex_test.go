@@ -79,3 +79,32 @@ func TestEnvSignatureIgnoresTransientMsgID(t *testing.T) {
 		t.Fatalf("expected envSignature to differ when sender/token changes")
 	}
 }
+
+func TestStderrNoiseFilterAggregatesStatsig(t *testing.T) {
+	f := newStderrNoiseFilter(time.Hour)
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	// Non-noise lines pass through immediately.
+	if out, ok := f.filter("ERROR codex_app_server: real error", t0); !ok || out != "ERROR codex_app_server: real error" {
+		t.Fatalf("expected non-noise line to pass through, got ok=%v out=%q", ok, out)
+	}
+
+	// First statsig line emits once with aggregation notice.
+	noise := "2026-12-30T10:00:00Z ERROR statsig_client::adapters::evaluations: timed out"
+	if out, ok := f.filter(noise, t0); !ok || out == "" {
+		t.Fatalf("expected first statsig line to be logged")
+	}
+
+	// Subsequent lines within 1h are suppressed.
+	for i := 1; i <= 5; i++ {
+		if _, ok := f.filter(noise, t0.Add(time.Duration(i)*time.Minute)); ok {
+			t.Fatalf("expected statsig noise #%d within interval to be suppressed", i)
+		}
+	}
+
+	// After 1h, emits a single aggregated summary line.
+	out, ok := f.filter(noise, t0.Add(time.Hour))
+	if !ok || out != "suppressed 6 statsig_client telemetry errors in the last 1h0m0s" {
+		t.Fatalf("unexpected hourly summary: ok=%v out=%q", ok, out)
+	}
+}

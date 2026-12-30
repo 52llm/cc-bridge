@@ -24,6 +24,7 @@ type TurnReq struct {
 	Env             map[string]string // Per-turn runtime & IM context env vars
 	IdleTimeout     time.Duration
 	MaxTimeout      time.Duration
+	Ephemeral       bool // Release harness thread state after turn completes (e.g. stateless cron)
 }
 
 // TurnHandle represents an active turn streaming canonical events.

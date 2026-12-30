@@ -1,6 +1,8 @@
 package core
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/52llm/cc-bridge/internal/config"
+	"github.com/52llm/cc-bridge/internal/im"
 	"github.com/52llm/cc-bridge/internal/store"
 	"github.com/52llm/cc-bridge/internal/types"
 )
@@ -127,5 +130,64 @@ func TestModelCommandRejectsAccessModeNames(t *testing.T) {
 	}
 	if sess != nil && sess.Model == "full" {
 		t.Fatalf("expected model NOT to be set to 'full', got %+v", sess)
+	}
+}
+
+func TestIPCSendRawCardAndQuoteLookup(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "cc-bridge.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	fp := &fakePlatform{}
+	cfg := &config.Config{
+		Bridge: config.BridgeConfig{
+			DataDir:           tmp,
+			BotTitle:          "bot",
+			DefaultAgent:      "codex",
+			DefaultWorkspace:  "main",
+			MaxConcurrentRuns: 2,
+		},
+		Workspaces: map[string]config.WorkspaceConfig{
+			"main": {Name: "main", Path: tmp, Agent: "codex", Mode: "ws"},
+		},
+	}
+	eng, err := NewEngine(cfg, st, fp)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+
+	rawCard := im.BuildMarkdownCard("Daily Alert", "Postpaid dropped by 54%.", "red")
+	body, _ := json.Marshal(IPCSendReq{
+		SessionKey: "feishu:oc_chat1",
+		RawCard:    rawCard,
+		Title:      "Daily Alert",
+		Summary:    "Postpaid dropped by 54%.",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewReader(body))
+	req.Header.Set("X-CC-Bridge-Token", eng.ipc.TokenFor(true))
+	rec := httptest.NewRecorder()
+	eng.ipc.handleSend(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		OK        bool   `json:"ok"`
+		MessageID string `json:"message_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal send resp: %v", err)
+	}
+	if !resp.OK || resp.MessageID == "" {
+		t.Fatalf("expected ok=true and non-empty message_id, got %+v", resp)
+	}
+
+	// Quoting that message_id restores full card title + body from SQLite outbound_messages.
+	quoted := eng.resolveQuotedText(context.Background(), resp.MessageID)
+	if !strings.Contains(quoted, "Daily Alert") || !strings.Contains(quoted, "Postpaid dropped by 54%.") {
+		t.Fatalf("expected full quoted card text from local outbound store, got %q", quoted)
 	}
 }

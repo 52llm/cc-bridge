@@ -218,7 +218,7 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 	}
 
 	// Register active turn subscriber BEFORE sending turn/start so no early notification is lost.
-	sub := client.registerTurn(threadID)
+	sub := client.registerTurn(threadID, req.Ephemeral)
 
 	inputs := make([]map[string]any, 0, 1+len(req.Images))
 	inputs = append(inputs, map[string]any{
@@ -256,6 +256,9 @@ func (r *CodexRunner) StartTurn(ctx context.Context, req TurnReq) (*TurnHandle, 
 	if err := client.call(ctx, "turn/start", turnParams, &turnResp); err != nil {
 		client.unregisterTurn(threadID, sub)
 		sub.closeEvents()
+		if req.Ephemeral {
+			client.cleanupEphemeralThread(threadID)
+		}
 		return nil, fmt.Errorf("turn/start: %w", err)
 	}
 	sub.setTurnID(turnResp.Turn.ID)
@@ -355,6 +358,9 @@ func (r *CodexRunner) abortTurn(client *codexClient, threadID string, sub *turnS
 	if client.unregisterTurn(threadID, sub) {
 		sub.emit(types.Event{Kind: types.EventError, SessionID: threadID, Err: reason})
 		sub.closeEvents()
+		if sub.ephemeral {
+			client.cleanupEphemeralThread(threadID)
+		}
 	}
 	if !client.isAlive() {
 		r.invalidateClient(client)
@@ -409,6 +415,7 @@ type rpcResult struct {
 
 type turnSub struct {
 	threadID   string
+	ephemeral  bool
 	events     chan types.Event
 	activityCh chan struct{}
 	doneCh     chan struct{}
@@ -422,9 +429,10 @@ type turnSub struct {
 	lastNonRetryEr  string
 }
 
-func newTurnSub(threadID string) *turnSub {
+func newTurnSub(threadID string, ephemeral bool) *turnSub {
 	return &turnSub{
 		threadID:   threadID,
+		ephemeral:  ephemeral,
 		events:     make(chan types.Event, 128),
 		activityCh: make(chan struct{}, 1),
 		doneCh:     make(chan struct{}),
@@ -699,12 +707,29 @@ func (c *codexClient) call(ctx context.Context, method string, params any, out a
 	}
 }
 
-func (c *codexClient) registerTurn(threadID string) *turnSub {
-	sub := newTurnSub(threadID)
+func (c *codexClient) registerTurn(threadID string, ephemeral bool) *turnSub {
+	sub := newTurnSub(threadID, ephemeral)
 	c.turnsMu.Lock()
 	c.turns[threadID] = sub
 	c.turnsMu.Unlock()
 	return sub
+}
+
+func (c *codexClient) cleanupEphemeralThread(threadID string) {
+	if threadID == "" {
+		return
+	}
+	c.clearThreadEnvSig(threadID)
+	if !c.isAlive() {
+		return
+	}
+	go func() {
+		uCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = c.call(uCtx, "thread/unsubscribe", map[string]any{
+			"threadId": threadID,
+		}, nil)
+	}()
 }
 
 func (c *codexClient) unregisterTurn(threadID string, target *turnSub) bool {
@@ -723,13 +748,56 @@ func (c *codexClient) getTurn(threadID string) *turnSub {
 	return c.turns[threadID]
 }
 
+type stderrNoiseFilter struct {
+	interval      time.Duration
+	seenFirst     bool
+	suppressed    int
+	lastSummaryAt time.Time
+}
+
+func newStderrNoiseFilter(interval time.Duration) *stderrNoiseFilter {
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	return &stderrNoiseFilter{interval: interval}
+}
+
+func isTelemetryNoiseLine(line string) bool {
+	return strings.Contains(line, "statsig_client::")
+}
+
+// filter returns the line to log and whether it should be emitted.
+func (f *stderrNoiseFilter) filter(line string, now time.Time) (string, bool) {
+	if !isTelemetryNoiseLine(line) {
+		return line, true
+	}
+	if !f.seenFirst {
+		f.seenFirst = true
+		f.lastSummaryAt = now
+		return line + " (subsequent statsig_client telemetry errors will be aggregated hourly)", true
+	}
+	f.suppressed++
+	if now.Sub(f.lastSummaryAt) >= f.interval {
+		count := f.suppressed
+		elapsed := now.Sub(f.lastSummaryAt).Round(time.Second)
+		f.suppressed = 0
+		f.lastSummaryAt = now
+		return fmt.Sprintf("suppressed %d statsig_client telemetry errors in the last %s", count, elapsed), true
+	}
+	return "", false
+}
+
 func (c *codexClient) logStderr(r io.Reader) {
+	filter := newStderrNoiseFilter(time.Hour)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line != "" {
-			log.Printf("[codex stderr] %s", line)
+		if line == "" {
+			continue
+		}
+		if out, ok := filter.filter(line, time.Now()); ok {
+			log.Printf("[codex stderr] %s", out)
 		}
 	}
 }
@@ -1020,6 +1088,9 @@ func (c *codexClient) handleNotification(method string, raw json.RawMessage) {
 				})
 			}
 			sub.closeEvents()
+			if sub.ephemeral {
+				c.cleanupEphemeralThread(n.ThreadID)
+			}
 		}
 
 	default:

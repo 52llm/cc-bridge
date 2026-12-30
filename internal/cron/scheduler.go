@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +86,11 @@ func (s *Scheduler) reloadLocked() error {
 		if !job.Enabled {
 			continue
 		}
+		if reason, expired := jobFinishedReason(job, time.Now()); expired {
+			log.Printf("[cron] auto-disabling job %s (%s): %s", job.ID, job.Name, reason)
+			_ = s.store.DisableCronJobWithStatus(job.ID, reason)
+			continue
+		}
 		j := job
 		exprs := splitExprs(j.Expr)
 		if len(exprs) == 0 {
@@ -136,6 +142,16 @@ func (s *Scheduler) executeJob(ctx context.Context, job types.CronJob) {
 	}
 	defer s.running.Delete(job.ID)
 
+	if fresh, err := s.store.GetCronJob(job.ID); err == nil && fresh != nil {
+		job = *fresh
+	}
+	if reason, finished := jobFinishedReason(job, time.Now()); finished {
+		log.Printf("[cron] skipping job %s (%s): %s", job.ID, job.Name, reason)
+		_ = s.store.DisableCronJobWithStatus(job.ID, reason)
+		_ = s.Reload()
+		return
+	}
+
 	log.Printf("[cron] executing job %s (%s) ws=%s agent=%s", job.ID, job.Name, job.Workspace, job.Agent)
 	summary, sentMsgID, err := s.runner(ctx, job)
 	status := "ok"
@@ -153,7 +169,88 @@ func (s *Scheduler) executeJob(ctx context.Context, job types.CronJob) {
 			SentAt:    time.Now(),
 		})
 	}
-	_ = s.store.UpdateCronJobRunStatus(job.ID, status)
+
+	disableAfter := false
+	nextCount := job.RunCount + 1
+	if job.MaxRuns > 0 && nextCount >= job.MaxRuns {
+		disableAfter = true
+		if err == nil {
+			status += fmt.Sprintf(" (completed %d/%d)", nextCount, job.MaxRuns)
+		}
+	} else if exp, ok := parseStoredExpiry(job.ExpiresAt); ok && !time.Now().Before(exp) {
+		disableAfter = true
+		if err == nil {
+			status += " (expired)"
+		}
+	}
+	_, _ = s.store.RecordCronJobRun(job.ID, status, disableAfter)
+	if disableAfter {
+		log.Printf("[cron] job %s (%s) auto-disabled after run #%d (%s)", job.ID, job.Name, nextCount, status)
+		_ = s.Reload()
+	}
+}
+
+func parseStoredExpiry(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func jobFinishedReason(job types.CronJob, now time.Time) (string, bool) {
+	if job.MaxRuns > 0 && job.RunCount >= job.MaxRuns {
+		return fmt.Sprintf("completed (%d/%d)", job.RunCount, job.MaxRuns), true
+	}
+	if exp, ok := parseStoredExpiry(job.ExpiresAt); ok && !now.Before(exp) {
+		return "expired", true
+	}
+	return "", false
+}
+
+// ParseExpiresAt parses an optional expiration specification into canonical RFC3339.
+// Accepts RFC3339, "2006-01-02 15:04", "2006-01-02 15:04:05", "2006-01-02" (end of day),
+// or relative durations like "2h", "+30m", "3d".
+func ParseExpiresAt(raw, tz string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	loc := time.Local
+	if strings.TrimSpace(tz) != "" {
+		if l, err := time.LoadLocation(strings.TrimSpace(tz)); err == nil {
+			loc = l
+		}
+	}
+	now := time.Now().In(loc)
+
+	rel := strings.TrimPrefix(s, "+")
+	if strings.HasSuffix(rel, "d") {
+		if days, err := strconv.Atoi(strings.TrimSuffix(rel, "d")); err == nil && days > 0 {
+			return now.Add(time.Duration(days) * 24 * time.Hour).Format(time.RFC3339), nil
+		}
+	}
+	if d, err := time.ParseDuration(rel); err == nil && d > 0 {
+		return now.Add(d).Format(time.RFC3339), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.In(loc).Format(time.RFC3339), nil
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04:05", "2006-01-02T15:04"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t.Format(time.RFC3339), nil
+		}
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, loc); err == nil {
+		// End of the specified calendar day in target timezone.
+		endOfDay := t.Add(24*time.Hour - time.Second)
+		return endOfDay.Format(time.RFC3339), nil
+	}
+	return "", fmt.Errorf("invalid expires_at %q (use RFC3339, YYYY-MM-DD HH:MM, YYYY-MM-DD, or duration like 2h / 3d)", raw)
 }
 
 func (s *Scheduler) RememberProactive(msgID string, pctx types.ProactiveContext) {

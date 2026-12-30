@@ -67,7 +67,7 @@ func printUsage() {
 
 Usage:
   cc-bridge daemon --config <config.toml>
-  cc-bridge send [--session <im_key>] [--title <t>] [--text <md>] [--image <path>] [--file <path>]
+  cc-bridge send [--session <im_key>] [--title <t>] [--text <md>] [--template <color>] [--card-file <json>] [--summary <text>] [--image <path>] [--file <path>] [--json]
   cc-bridge cron <list|add|del|pause|resume|run> [flags]
   cc-bridge status [--config <config.toml>] [--sock <path>] [--json]
   cc-bridge turns [--config <config.toml>] [--db <path>] [--ws <name>] [--session <id>] [--trigger im|cron] [--status ok|error|aborted] [--since 7d|24h|YYYY-MM-DD] [--limit 20] [--json]
@@ -181,8 +181,12 @@ func runSend(args []string) error {
 	sessionKey := fs.String("session", os.Getenv("CC_BRIDGE_SESSION_KEY"), "target IM session key")
 	title := fs.String("title", "", "optional card title")
 	text := fs.String("text", "", "optional markdown text")
+	tmpl := fs.String("template", "", "optional card header color template")
+	cardFile := fs.String("card-file", "", "path to raw Card 2.0 JSON file (or '-' for stdin)")
+	summary := fs.String("summary", "", "optional plain text summary saved for quote lookup")
 	imagePath := fs.String("image", "", "path to image file to upload")
 	filePath := fs.String("file", "", "path to file to upload")
+	asJSON := fs.Bool("json", false, "output raw JSON response including message_id")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -190,8 +194,24 @@ func runSend(args []string) error {
 	if *sessionKey == "" {
 		return fmt.Errorf("--session or CC_BRIDGE_SESSION_KEY is required")
 	}
-	if *text == "" && *imagePath == "" && *filePath == "" {
-		return fmt.Errorf("at least one of --text, --image, or --file must be specified")
+	if *text == "" && *cardFile == "" && *imagePath == "" && *filePath == "" {
+		return fmt.Errorf("at least one of --text, --card-file, --image, or --file must be specified")
+	}
+	var rawCard map[string]any
+	if *cardFile != "" {
+		var raw []byte
+		var err error
+		if *cardFile == "-" {
+			raw, err = io.ReadAll(os.Stdin)
+		} else {
+			raw, err = os.ReadFile(*cardFile)
+		}
+		if err != nil {
+			return fmt.Errorf("read --card-file: %w", err)
+		}
+		if err := json.Unmarshal(raw, &rawCard); err != nil {
+			return fmt.Errorf("parse --card-file json: %w", err)
+		}
 	}
 	absOrEmpty := func(p string) string {
 		if p == "" {
@@ -208,12 +228,19 @@ func runSend(args []string) error {
 		SessionKey: *sessionKey,
 		Title:      *title,
 		Text:       *text,
+		Template:   *tmpl,
+		RawCard:    rawCard,
+		Summary:    *summary,
 		ImagePath:  absOrEmpty(*imagePath),
 		FilePath:   absOrEmpty(*filePath),
 	}
-	_, err := ipcRequest(*sock, http.MethodPost, "/v1/send", payload)
+	body, err := ipcRequest(*sock, http.MethodPost, "/v1/send", payload)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		fmt.Println(strings.TrimSpace(string(body)))
+		return nil
 	}
 	fmt.Println("ok")
 	return nil
@@ -249,7 +276,14 @@ func runCron(args []string) error {
 		agent := fs.String("agent", "", "codex | claude")
 		prompt := fs.String("prompt", "", "prompt to execute")
 		session := fs.String("session", os.Getenv("CC_BRIDGE_SESSION_KEY"), "target IM session key")
+		once := fs.Bool("once", false, "run once then auto-disable (alias for --max-runs 1)")
+		maxRuns := fs.Int("max-runs", 0, "auto-disable after N runs (0 = unlimited)")
+		expiresAt := fs.String("expires-at", "", "auto-disable after time/duration (e.g. 2h, 3d, 2026-12-30 18:00, RFC3339)")
 		_ = fs.Parse(rest)
+		resolvedMax := *maxRuns
+		if *once && resolvedMax == 0 {
+			resolvedMax = 1
+		}
 		body, err := ipcRequest(*sock, http.MethodPost, "/v1/cron/add", core.IPCCronAddReq{
 			Name:        *name,
 			Expr:        *expr,
@@ -259,6 +293,8 @@ func runCron(args []string) error {
 			OwnerID:     os.Getenv("CC_BRIDGE_SENDER_ID"),
 			Prompt:      *prompt,
 			TargetIMKey: *session,
+			MaxRuns:     resolvedMax,
+			ExpiresAt:   *expiresAt,
 		})
 		if err != nil {
 			return err

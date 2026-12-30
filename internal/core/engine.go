@@ -98,6 +98,42 @@ func NewEngine(cfg *config.Config, st *store.Store, platform im.Platform) (*Engi
 	e.runners["codex"] = harness.NewCodexRunner(cfg.Codex, cfg.Bridge.DataDir, baseEnv)
 	e.runners["claude"] = harness.NewClaudeRunner(cfg.Claude, baseEnv)
 	e.scheduler = cron.NewScheduler(st, e.runCronJob)
+
+	if rec, ok := platform.(im.SentRecorder); ok && st != nil {
+		rec.SetOnSent(func(msgID string, target types.Target, msg types.OutboundMsg) {
+			title := strings.TrimSpace(msg.Title)
+			body := strings.TrimSpace(msg.Markdown)
+			if msg.RawCard != nil {
+				ct, cb := im.ExtractCardText(msg.RawCard)
+				if ct != "" {
+					title = ct
+				}
+				if cb != "" {
+					body = cb
+				}
+			}
+			if title == "" && body == "" {
+				return
+			}
+			imKey := ""
+			if target.ChatID != "" {
+				plat := target.Platform
+				if plat == "" {
+					plat = platform.Name()
+				}
+				imKey = plat + ":" + target.ChatID
+				if target.ThreadID != "" {
+					imKey += ":" + target.ThreadID
+				}
+			}
+			_ = st.SaveOutboundMessage(types.OutboundRecord{
+				MessageID: msgID,
+				IMKey:     imKey,
+				Title:     title,
+				Body:      body,
+			})
+		})
+	}
 	return e, nil
 }
 
@@ -389,9 +425,7 @@ func (e *Engine) executeUserTurn(
 
 	var quotedText string
 	if proactiveNote == "" && msg.ParentID != "" {
-		if q, err := e.platform.GetMessageText(context.Background(), msg.ParentID); err == nil && q != "" {
-			quotedText = q
-		}
+		quotedText = e.resolveQuotedText(context.Background(), msg.ParentID)
 	}
 
 	isFreshSession := sess.ExternalSID == ""
@@ -433,6 +467,35 @@ func (e *Engine) executeUserTurn(
 	if res.DeliveryErr != nil {
 		log.Printf("[engine] turn delivery failed im_key=%s sender=%s agent=%s err=%v", imKey, msg.SenderID, sess.Agent, res.DeliveryErr)
 	}
+}
+
+func (e *Engine) resolveQuotedText(ctx context.Context, parentID string) string {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return ""
+	}
+	if e.store != nil {
+		if rec, err := e.store.GetOutboundMessage(parentID); err == nil && rec != nil {
+			var parts []string
+			if strings.TrimSpace(rec.Title) != "" {
+				parts = append(parts, strings.TrimSpace(rec.Title))
+			}
+			if strings.TrimSpace(rec.Body) != "" {
+				parts = append(parts, strings.TrimSpace(rec.Body))
+			}
+			if combined := strings.TrimSpace(strings.Join(parts, "\n")); combined != "" {
+				return truncate(combined, 2500)
+			}
+		}
+	}
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	q, err := e.platform.GetMessageText(qctx, parentID)
+	if err != nil {
+		log.Printf("[engine] fetch quoted message %s failed: %v", parentID, err)
+		return ""
+	}
+	return truncate(strings.TrimSpace(q), 2500)
 }
 
 func buildTurnRecord(sessionID, imKey, workspace, agent, senderID, trigger, userText string, res StreamResult) types.Turn {
@@ -626,7 +689,7 @@ func (e *Engine) buildUserPrompt(
 
 	if isFresh {
 		hint := fmt.Sprintf(
-			"[Bridge 能力提示] 当前会话键 `--session %s`（工作区 `%s`）。需要向聊天发送文件或图片时，可执行 `cc-bridge send --session %s --file <path>` 或 `--image <path>`；如需创建定时 AI 巡检任务，可执行 `cc-bridge cron add --name ... --expr ... --ws %s --session %s --prompt ...`（环境变量 CC_BRIDGE_SOCK / CC_BRIDGE_TOKEN / CC_BRIDGE_SENDER_ID 已自动注入）。",
+			"[Bridge 能力提示] 当前会话键 `--session %s`（工作区 `%s`）。需要向聊天发送文件或图片时，可执行 `cc-bridge send --session %s --file <path>` 或 `--image <path>`；如需创建定时 AI 巡检任务，可执行 `cc-bridge cron add --name ... --expr ... --ws %s --session %s --prompt ...`（支持 `--once`、`--max-runs <n>`、`--expires-at <2h|YYYY-MM-DD HH:MM>` 控制一次性或自动过期；环境变量 CC_BRIDGE_SOCK / CC_BRIDGE_TOKEN / CC_BRIDGE_SENDER_ID 已自动注入）。",
 			imKey, ws.Name, imKey, ws.Name, imKey,
 		)
 		parts = append(parts, hint)
@@ -1009,8 +1072,25 @@ func (e *Engine) handleCronSlash(args []string, senderID, imKey string, target t
 			if !j.Enabled {
 				st = "⏸"
 			}
-			fmt.Fprintf(&sb, "%s `%s` **%s** (`%s`, ws=`%s`, agent=`%s`)\n  - 上次运行：%s (%s)\n",
-				st, j.ID, j.Name, j.Expr, j.Workspace, j.Agent, valueOr(j.LastRunAt, "从未"), valueOr(j.LastStatus, "-"))
+			var meta []string
+			if j.MaxRuns > 0 {
+				meta = append(meta, fmt.Sprintf("runs=%d/%d", j.RunCount, j.MaxRuns))
+			} else if j.RunCount > 0 {
+				meta = append(meta, fmt.Sprintf("runs=%d", j.RunCount))
+			}
+			if j.ExpiresAt != "" {
+				expDisp := j.ExpiresAt
+				if t, err := time.Parse(time.RFC3339, j.ExpiresAt); err == nil {
+					expDisp = t.Local().Format("01-02 15:04")
+				}
+				meta = append(meta, "截止 "+expDisp)
+			}
+			metaStr := ""
+			if len(meta) > 0 {
+				metaStr = ", " + strings.Join(meta, ", ")
+			}
+			fmt.Fprintf(&sb, "%s `%s` **%s** (`%s`, ws=`%s`, agent=`%s`%s)\n  - 上次运行：%s (%s)\n",
+				st, j.ID, j.Name, j.Expr, j.Workspace, j.Agent, metaStr, valueOr(j.LastRunAt, "从未"), valueOr(j.LastStatus, "-"))
 		}
 		e.replySimple(target, "定时任务列表", sb.String(), "blue")
 		return
@@ -1171,6 +1251,7 @@ func (e *Engine) runCronJob(ctx context.Context, job types.CronJob) (string, str
 		},
 		IdleTimeout: time.Duration(e.cfg.Bridge.IdleTimeoutSec) * time.Second,
 		MaxTimeout:  time.Duration(e.cfg.Bridge.MaxTimeoutSec) * time.Second,
+		Ephemeral:   true,
 	}
 
 	handle, err := runner.StartTurn(runCtx, req)

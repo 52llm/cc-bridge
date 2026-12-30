@@ -9,6 +9,14 @@ import (
 type MessageHandler func(msg types.InboundMsg)
 type CardActionHandler func(ctx context.Context, act types.CardAction) (*types.CardActionResp, error)
 
+type SentCallback func(msgID string, target types.Target, msg types.OutboundMsg)
+
+// SentRecorder is optionally implemented by platforms that can notify the engine
+// whenever a message or split card part is sent or updated.
+type SentRecorder interface {
+	SetOnSent(fn SentCallback)
+}
+
 // Platform abstracts any IM backend (Feishu WS, Telegram Long Polling, Slack Socket Mode, etc.).
 type Platform interface {
 	Name() string

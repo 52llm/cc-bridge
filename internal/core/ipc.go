@@ -29,11 +29,14 @@ type IPCServer struct {
 }
 
 type IPCSendReq struct {
-	SessionKey string `json:"session_key"`
-	Title      string `json:"title,omitempty"`
-	Text       string `json:"text,omitempty"`
-	ImagePath  string `json:"image_path,omitempty"`
-	FilePath   string `json:"file_path,omitempty"`
+	SessionKey string         `json:"session_key"`
+	Title      string         `json:"title,omitempty"`
+	Text       string         `json:"text,omitempty"`
+	Template   string         `json:"template,omitempty"`
+	RawCard    map[string]any `json:"raw_card,omitempty"`
+	Summary    string         `json:"summary,omitempty"`
+	ImagePath  string         `json:"image_path,omitempty"`
+	FilePath   string         `json:"file_path,omitempty"`
 }
 
 type IPCCronAddReq struct {
@@ -45,6 +48,8 @@ type IPCCronAddReq struct {
 	OwnerID     string `json:"owner_id,omitempty"`
 	Prompt      string `json:"prompt"`
 	TargetIMKey string `json:"target_im_key"`
+	MaxRuns     int    `json:"max_runs,omitempty"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
 }
 
 func NewIPCServer(sockPath string, engine *Engine) (*IPCServer, error) {
@@ -201,18 +206,53 @@ func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	if req.Text != "" {
+	var sentMsgID string
+	if req.RawCard != nil {
+		id, err := s.engine.platform.Send(ctx, target, types.OutboundMsg{
+			Title:   req.Title,
+			RawCard: req.RawCard,
+		})
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, "send raw_card failed: "+err.Error())
+			return
+		}
+		sentMsgID = id
+		if sentMsgID != "" && s.engine.store != nil {
+			if strings.TrimSpace(req.Summary) != "" || strings.TrimSpace(req.Title) != "" {
+				_ = s.engine.store.SaveOutboundMessage(types.OutboundRecord{
+					MessageID: sentMsgID,
+					IMKey:     req.SessionKey,
+					Title:     req.Title,
+					Body:      req.Summary,
+				})
+			}
+		}
+	} else if req.Text != "" {
 		title := req.Title
 		if title == "" {
 			title = s.engine.cfg.Bridge.BotTitle
 		}
-		if _, err := s.engine.platform.Send(ctx, target, types.OutboundMsg{
+		tmpl := strings.TrimSpace(req.Template)
+		if tmpl == "" {
+			tmpl = "blue"
+		}
+		id, err := s.engine.platform.Send(ctx, target, types.OutboundMsg{
 			Title:    title,
 			Markdown: req.Text,
-			Template: "blue",
-		}); err != nil {
+			Template: tmpl,
+		})
+		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, "send text failed: "+err.Error())
 			return
+		}
+		sentMsgID = id
+		if sentMsgID != "" && s.engine.store != nil && strings.TrimSpace(req.Summary) != "" {
+			_ = s.engine.store.SaveOutboundMessage(types.OutboundRecord{
+				MessageID: sentMsgID,
+				IMKey:     req.SessionKey,
+				Title:     title,
+				Body:      req.Summary,
+			})
 		}
 	}
 	if req.ImagePath != "" {
@@ -227,7 +267,11 @@ func (s *IPCServer) handleSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	resp := map[string]any{"ok": true}
+	if sentMsgID != "" {
+		resp["message_id"] = sentMsgID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *IPCServer) canAccessCronJobIPC(isAdmin bool, job types.CronJob) bool {
@@ -297,6 +341,15 @@ func (s *IPCServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid cron expr: "+err.Error())
 		return
 	}
+	if req.MaxRuns < 0 {
+		writeJSONError(w, http.StatusBadRequest, "max_runs must be >= 0")
+		return
+	}
+	expiresAt, err := cron.ParseExpiresAt(req.ExpiresAt, req.Timezone)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	wsName := req.Workspace
 	if !isAdmin {
 		wsName = s.engine.cfg.Bridge.DefaultWorkspace
@@ -323,6 +376,8 @@ func (s *IPCServer) handleCronAdd(w http.ResponseWriter, r *http.Request) {
 		Prompt:      req.Prompt,
 		TargetIMKey: req.TargetIMKey,
 		Enabled:     true,
+		MaxRuns:     req.MaxRuns,
+		ExpiresAt:   expiresAt,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

@@ -308,3 +308,43 @@ func TestFeishuShouldIgnoreByMention(t *testing.T) {
 		t.Fatalf("require_mention_in_group=true must ignore unmentioned group message")
 	}
 }
+
+func TestParseInteractiveCardAndSentCallback(t *testing.T) {
+	// Case 1: Feishu im.v1.message.get degraded Card 2.0 payload with title + upgrade placeholder.
+	degraded := `{"title":"Daily Alert (-54%)","elements":[[{"tag":"img","image_key":"img_1"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":""}]]}`
+	txt, _ := parseFeishuContent("interactive", degraded)
+	if txt != "Daily Alert (-54%)" {
+		t.Fatalf("expected title without placeholder, got %q", txt)
+	}
+
+	// Case 2: Full Card 2.0 payload extracts header title + markdown body.
+	card := BuildMarkdownCard("Summary", "Line A\n\nLine B", "blue")
+	title, body := ExtractCardText(card)
+	if title != "Summary" || !strings.Contains(body, "Line A") || !strings.Contains(body, "Line B") {
+		t.Fatalf("unexpected extracted card text: title=%q body=%q", title, body)
+	}
+
+	// Case 3: SetOnSent fires for each split card part and RawCard.
+	var recorded []string
+	fp := &FeishuPlatform{
+		sendPayloadFn: func(_ context.Context, _ types.Target, _ string, _ string) (string, error) {
+			return fmt.Sprintf("om_part_%d", len(recorded)+1), nil
+		},
+	}
+	fp.SetOnSent(func(msgID string, _ types.Target, msg types.OutboundMsg) {
+		recorded = append(recorded, msgID+":"+msg.Title)
+	})
+	var six []string
+	for i := 1; i <= 6; i++ {
+		six = append(six, makeTable(i))
+	}
+	if _, err := fp.Send(context.Background(), types.Target{ChatID: "oc_1"}, types.OutboundMsg{
+		Title:    "Report",
+		Markdown: strings.Join(six, "\n\n"),
+	}); err != nil {
+		t.Fatalf("send split cards: %v", err)
+	}
+	if len(recorded) != 2 || recorded[0] != "om_part_1:Report (1/2)" || recorded[1] != "om_part_2:Report (2/2)" {
+		t.Fatalf("unexpected SetOnSent records: %v", recorded)
+	}
+}

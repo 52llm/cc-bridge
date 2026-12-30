@@ -40,6 +40,27 @@ type FeishuPlatform struct {
 	// Optional test hooks overriding Feishu SDK transport calls.
 	sendPayloadFn func(ctx context.Context, target types.Target, msgType, content string) (string, error)
 	patchCardFn   func(ctx context.Context, msgID, content string) error
+
+	onSentMu sync.RWMutex
+	onSent   SentCallback
+}
+
+func (f *FeishuPlatform) SetOnSent(fn SentCallback) {
+	f.onSentMu.Lock()
+	f.onSent = fn
+	f.onSentMu.Unlock()
+}
+
+func (f *FeishuPlatform) notifySent(msgID string, target types.Target, msg types.OutboundMsg) {
+	if msgID == "" {
+		return
+	}
+	f.onSentMu.RLock()
+	fn := f.onSent
+	f.onSentMu.RUnlock()
+	if fn != nil {
+		fn(msgID, target, msg)
+	}
 }
 
 func (f *FeishuPlatform) ensureBotOpenID(ctx context.Context) string {
@@ -322,7 +343,11 @@ func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg type
 		if err != nil {
 			return "", err
 		}
-		return f.sendPayload(ctx, target, larkim.MsgTypeInteractive, string(cardJSON))
+		id, err := f.sendPayload(ctx, target, larkim.MsgTypeInteractive, string(cardJSON))
+		if err == nil && id != "" {
+			f.notifySent(id, target, msg)
+		}
+		return id, err
 	}
 
 	chunks := splitFeishuMarkdown(msg.Markdown, feishuMaxTablesPerCard, feishuMaxCardMarkdownBytes)
@@ -332,6 +357,13 @@ func (f *FeishuPlatform) Send(ctx context.Context, target types.Target, msg type
 		id, err := f.sendMarkdownCardWithFallback(ctx, target, partTitle, chunk, msg.Template)
 		if err != nil {
 			return firstID, err
+		}
+		if id != "" {
+			f.notifySent(id, target, types.OutboundMsg{
+				Title:    partTitle,
+				Markdown: chunk,
+				Template: msg.Template,
+			})
 		}
 		if firstID == "" {
 			firstID = id
@@ -468,7 +500,11 @@ func (f *FeishuPlatform) Update(ctx context.Context, msgID string, msg types.Out
 		return err
 	}
 	patchErr := f.patchCardPayload(ctx, msgID, string(cardJSON))
-	if patchErr == nil || msg.RawCard != nil || ctx.Err() != nil {
+	if patchErr == nil {
+		f.notifySent(msgID, types.Target{}, msg)
+		return nil
+	}
+	if msg.RawCard != nil || ctx.Err() != nil {
 		return patchErr
 	}
 	if countMarkdownTables(msg.Markdown) > 0 {
@@ -476,6 +512,7 @@ func (f *FeishuPlatform) Update(ctx context.Context, msgID string, msg types.Out
 		if degradedJSON, mErr := json.Marshal(BuildMarkdownCard(msg.Title, degraded, msg.Template)); mErr == nil {
 			if err2 := f.patchCardPayload(ctx, msgID, string(degradedJSON)); err2 == nil {
 				log.Printf("[feishu] card update succeeded after degrading tables msg_id=%s", msgID)
+				f.notifySent(msgID, types.Target{}, msg)
 				return nil
 			}
 		}
@@ -780,31 +817,115 @@ func parseFeishuContent(msgType, raw string) (string, []types.Attachment) {
 		}
 		return strings.Join(parts, "\n"), atts
 	case "interactive":
-		// Extract readable text when user quotes a bot card.
-		var sb strings.Builder
-		extractTextRecursive(data, &sb)
-		return strings.TrimSpace(sb.String()), nil
+		// Extract readable text when user quotes a bot card (supports both Card 2.0
+		// payloads and Feishu im.v1.message.get degraded card JSON with title/text).
+		title, body := ExtractCardText(data)
+		switch {
+		case title != "" && body != "":
+			return title + "\n" + body, nil
+		case title != "":
+			return title, nil
+		default:
+			return body, nil
+		}
 	default:
 		return raw, nil
 	}
 }
 
-func extractTextRecursive(v any, sb *strings.Builder) {
+var feishuCardFallbackPlaceholders = map[string]struct{}{
+	"请升级至最新版本客户端，以查看内容": {},
+	"请升级至最新版本客户端,以查看内容": {},
+	"please upgrade to the latest version to view this content": {},
+}
+
+func isFeishuCardPlaceholder(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	_, ok := feishuCardFallbackPlaceholders[strings.ToLower(trimmed)]
+	return ok
+}
+
+// ExtractCardText extracts a readable (title, body) pair from either a full Feishu
+// Card 2.0 / 1.0 JSON object or the degraded interactive JSON returned by
+// im.v1.message.get, filtering out Feishu's Card 2.0 upgrade placeholder text.
+func ExtractCardText(data map[string]any) (string, string) {
+	if len(data) == 0 {
+		return "", ""
+	}
+	var title string
+	if t, ok := data["title"].(string); ok {
+		title = strings.TrimSpace(t)
+	}
+	if title == "" {
+		if hdr, ok := data["header"].(map[string]any); ok {
+			if tObj, ok := hdr["title"].(map[string]any); ok {
+				if c, ok := tObj["content"].(string); ok {
+					title = strings.TrimSpace(c)
+				}
+			}
+		}
+	}
+
+	var parts []string
+	appendPart := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || isFeishuCardPlaceholder(s) {
+			return
+		}
+		if title != "" && s == title {
+			return
+		}
+		if len(parts) > 0 && parts[len(parts)-1] == s {
+			return
+		}
+		parts = append(parts, s)
+	}
+
+	extractCardParts(data, appendPart)
+	return title, strings.Join(parts, "\n")
+}
+
+func extractCardParts(v any, emit func(string)) {
 	switch x := v.(type) {
 	case map[string]any:
+		// Skip header since title is extracted separately; skip button values/metadata.
+		if tag, _ := x["tag"].(string); tag == "button" {
+			if tObj, ok := x["text"].(map[string]any); ok {
+				if c, ok := tObj["content"].(string); ok {
+					emit("[" + strings.TrimSpace(c) + "]")
+				}
+			}
+			return
+		}
 		if c, ok := x["content"].(string); ok && c != "" {
-			sb.WriteString(c)
-			sb.WriteByte('\n')
+			emit(c)
+		}
+		if t, ok := x["text"].(string); ok && t != "" {
+			emit(t)
+		}
+		// Walk body/elements/columns/text in a deterministic order where possible.
+		for _, k := range []string{"body", "elements", "columns", "text", "fields", "note"} {
+			if val, exists := x[k]; exists {
+				extractCardParts(val, emit)
+			}
 		}
 		for k, val := range x {
-			if k == "content" {
+			switch k {
+			case "header", "title", "content", "text", "body", "elements", "columns", "fields", "note", "config", "value", "schema", "tag", "template", "type", "image_key", "img_key":
 				continue
 			}
-			extractTextRecursive(val, sb)
+			extractCardParts(val, emit)
 		}
 	case []any:
 		for _, item := range x {
-			extractTextRecursive(item, sb)
+			extractCardParts(item, emit)
+		}
+	case []map[string]any:
+		for _, item := range x {
+			extractCardParts(item, emit)
 		}
 	}
 }

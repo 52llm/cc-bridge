@@ -167,8 +167,21 @@ type CronJob struct {
 	Prompt      string `json:"prompt"`
 	TargetIMKey string `json:"target_im_key"`
 	Enabled     bool   `json:"enabled"`
+	RunCount    int    `json:"run_count"`
+	MaxRuns     int    `json:"max_runs,omitempty"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
 	LastRunAt   string `json:"last_run_at"`
 	LastStatus  string `json:"last_status"`
+}
+
+// OutboundRecord persists readable text of messages/cards sent by the bridge so
+// quoting Feishu Card 2.0 messages restores full content even across restarts.
+type OutboundRecord struct {
+	MessageID string    `json:"message_id"`
+	IMKey     string    `json:"im_key"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ProactiveContext remembers a proactively pushed message so quoting it resumes context.

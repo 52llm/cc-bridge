@@ -87,9 +87,22 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
 	prompt        TEXT NOT NULL,
 	target_im_key TEXT NOT NULL,
 	enabled       INTEGER NOT NULL DEFAULT 1,
+	run_count     INTEGER NOT NULL DEFAULT 0,
+	max_runs      INTEGER NOT NULL DEFAULT 0,
+	expires_at    TEXT NOT NULL DEFAULT '',
 	last_run_at   TEXT NOT NULL DEFAULT '',
 	last_status   TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS outbound_messages (
+	message_id TEXT PRIMARY KEY,
+	im_key     TEXT NOT NULL DEFAULT '',
+	title      TEXT NOT NULL DEFAULT '',
+	body       TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_messages_created
+	ON outbound_messages(created_at DESC);
 `
 
 func Open(dbPath string) (*Store, error) {
@@ -166,6 +179,9 @@ func migrateSchema(db *sql.DB) error {
 	}{
 		{"sessions", "effort", `ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''`},
 		{"cron_jobs", "owner_id", `ALTER TABLE cron_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`},
+		{"cron_jobs", "run_count", `ALTER TABLE cron_jobs ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0`},
+		{"cron_jobs", "max_runs", `ALTER TABLE cron_jobs ADD COLUMN max_runs INTEGER NOT NULL DEFAULT 0`},
+		{"cron_jobs", "expires_at", `ALTER TABLE cron_jobs ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`},
 		{"turns", "sender_id", `ALTER TABLE turns ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''`},
 		{"turns", "trigger", `ALTER TABLE turns ADD COLUMN trigger TEXT NOT NULL DEFAULT 'im'`},
 		{"turns", "status", `ALTER TABLE turns ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'`},
@@ -667,10 +683,25 @@ func (s *Store) ListCardActions(limit int) ([]types.CardActionAudit, error) {
 
 // --- cron_jobs ---
 
+const selectCronCols = `id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, run_count, max_runs, expires_at, last_run_at, last_status`
+
+func scanCronJob(row interface{ Scan(...any) error }) (types.CronJob, error) {
+	var j types.CronJob
+	var enabled int
+	if err := row.Scan(
+		&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.OwnerID,
+		&j.Prompt, &j.TargetIMKey, &enabled, &j.RunCount, &j.MaxRuns, &j.ExpiresAt,
+		&j.LastRunAt, &j.LastStatus,
+	); err != nil {
+		return types.CronJob{}, err
+	}
+	j.Enabled = enabled != 0
+	return j, nil
+}
+
 func (s *Store) ListCronJobs() ([]types.CronJob, error) {
 	rows, err := s.db.Query(
-		`SELECT id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, last_run_at, last_status
-		 FROM cron_jobs ORDER BY id ASC`,
+		`SELECT ` + selectCronCols + ` FROM cron_jobs ORDER BY id ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -679,12 +710,10 @@ func (s *Store) ListCronJobs() ([]types.CronJob, error) {
 
 	var jobs []types.CronJob
 	for rows.Next() {
-		var j types.CronJob
-		var enabled int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.OwnerID, &j.Prompt, &j.TargetIMKey, &enabled, &j.LastRunAt, &j.LastStatus); err != nil {
+		j, err := scanCronJob(rows)
+		if err != nil {
 			return nil, err
 		}
-		j.Enabled = enabled != 0
 		jobs = append(jobs, j)
 	}
 	return jobs, rows.Err()
@@ -692,19 +721,16 @@ func (s *Store) ListCronJobs() ([]types.CronJob, error) {
 
 func (s *Store) GetCronJob(id string) (*types.CronJob, error) {
 	row := s.db.QueryRow(
-		`SELECT id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, last_run_at, last_status
-		 FROM cron_jobs WHERE id = ?`,
+		`SELECT `+selectCronCols+` FROM cron_jobs WHERE id = ?`,
 		id,
 	)
-	var j types.CronJob
-	var enabled int
-	if err := row.Scan(&j.ID, &j.Name, &j.Expr, &j.Timezone, &j.Workspace, &j.Agent, &j.OwnerID, &j.Prompt, &j.TargetIMKey, &enabled, &j.LastRunAt, &j.LastStatus); err != nil {
+	j, err := scanCronJob(row)
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
 	}
-	j.Enabled = enabled != 0
 	return &j, nil
 }
 
@@ -715,13 +741,16 @@ func (s *Store) UpsertCronJob(job types.CronJob) (types.CronJob, error) {
 	if job.Timezone == "" {
 		job.Timezone = "Asia/Shanghai"
 	}
+	if job.MaxRuns < 0 {
+		job.MaxRuns = 0
+	}
 	en := 0
 	if job.Enabled {
 		en = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO cron_jobs(id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, last_run_at, last_status)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO cron_jobs(id, name, expr, timezone, workspace, agent, owner_id, prompt, target_im_key, enabled, run_count, max_runs, expires_at, last_run_at, last_status)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   name = excluded.name,
 		   expr = excluded.expr,
@@ -731,8 +760,12 @@ func (s *Store) UpsertCronJob(job types.CronJob) (types.CronJob, error) {
 		   owner_id = excluded.owner_id,
 		   prompt = excluded.prompt,
 		   target_im_key = excluded.target_im_key,
-		   enabled = excluded.enabled`,
-		job.ID, job.Name, job.Expr, job.Timezone, job.Workspace, job.Agent, job.OwnerID, job.Prompt, job.TargetIMKey, en, job.LastRunAt, job.LastStatus,
+		   enabled = excluded.enabled,
+		   max_runs = excluded.max_runs,
+		   expires_at = excluded.expires_at`,
+		job.ID, job.Name, job.Expr, job.Timezone, job.Workspace, job.Agent, job.OwnerID,
+		job.Prompt, job.TargetIMKey, en, job.RunCount, job.MaxRuns, job.ExpiresAt,
+		job.LastRunAt, job.LastStatus,
 	)
 	return job, err
 }
@@ -765,4 +798,113 @@ func (s *Store) UpdateCronJobRunStatus(id, status string) error {
 		nowISO(), status, id,
 	)
 	return err
+}
+
+// RecordCronJobRun atomically increments run_count, updates last_run_at / last_status,
+// and optionally disables the job when it reached max_runs or expires_at.
+func (s *Store) RecordCronJobRun(id, status string, disable bool) (int, error) {
+	now := nowISO()
+	if disable {
+		if _, err := s.db.Exec(
+			`UPDATE cron_jobs SET run_count = run_count + 1, last_run_at = ?, last_status = ?, enabled = 0 WHERE id = ?`,
+			now, status, id,
+		); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := s.db.Exec(
+			`UPDATE cron_jobs SET run_count = run_count + 1, last_run_at = ?, last_status = ? WHERE id = ?`,
+			now, status, id,
+		); err != nil {
+			return 0, err
+		}
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT run_count FROM cron_jobs WHERE id = ?`, id).Scan(&count); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *Store) DisableCronJobWithStatus(id, status string) error {
+	_, err := s.db.Exec(
+		`UPDATE cron_jobs SET enabled = 0, last_status = ? WHERE id = ?`,
+		status, id,
+	)
+	return err
+}
+
+// --- outbound_messages ---
+
+const (
+	maxOutboundBodyRunes = 16000
+	maxOutboundRows      = 5000
+)
+
+func trimRunes(s string, limit int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= limit {
+		return string(r)
+	}
+	return string(r[:limit]) + "…"
+}
+
+func (s *Store) SaveOutboundMessage(rec types.OutboundRecord) error {
+	msgID := strings.TrimSpace(rec.MessageID)
+	if msgID == "" {
+		return nil
+	}
+	title := trimRunes(rec.Title, 500)
+	body := trimRunes(rec.Body, maxOutboundBodyRunes)
+	if title == "" && body == "" {
+		return nil
+	}
+	createdAt := nowISO()
+	if !rec.CreatedAt.IsZero() {
+		createdAt = rec.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO outbound_messages(message_id, im_key, title, body, created_at)
+		 VALUES(?, ?, ?, ?, ?)
+		 ON CONFLICT(message_id) DO UPDATE SET
+		   im_key = CASE WHEN excluded.im_key != '' THEN excluded.im_key ELSE outbound_messages.im_key END,
+		   title  = CASE WHEN excluded.title  != '' THEN excluded.title  ELSE outbound_messages.title  END,
+		   body   = CASE WHEN excluded.body   != '' THEN excluded.body   ELSE outbound_messages.body   END`,
+		msgID, strings.TrimSpace(rec.IMKey), title, body, createdAt,
+	); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(
+		`DELETE FROM outbound_messages
+		 WHERE message_id IN (
+		   SELECT message_id FROM outbound_messages
+		   ORDER BY created_at DESC LIMIT -1 OFFSET ?
+		 )`,
+		maxOutboundRows,
+	)
+	return nil
+}
+
+func (s *Store) GetOutboundMessage(msgID string) (*types.OutboundRecord, error) {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(
+		`SELECT message_id, im_key, title, body, created_at FROM outbound_messages WHERE message_id = ?`,
+		msgID,
+	)
+	var rec types.OutboundRecord
+	var createdRaw string
+	if err := row.Scan(&rec.MessageID, &rec.IMKey, &rec.Title, &rec.Body, &createdRaw); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rec.CreatedAt = parseISO(createdRaw)
+	return &rec, nil
 }
