@@ -9,6 +9,7 @@ import (
 func TestBuildEnvAppliesOverridesAndDeletesEmpty(t *testing.T) {
 	t.Setenv("TEST_KEEP_VAR", "orig")
 	t.Setenv("TEST_DROP_VAR", "to_remove")
+	t.Setenv("CC_BRIDGE_ADMIN_TOKEN", "secret-admin-tok")
 
 	env := BuildEnv(map[string]string{
 		"CC_BRIDGE_SENDER_ID": "ou_sender_1",
@@ -35,6 +36,9 @@ func TestBuildEnvAppliesOverridesAndDeletesEmpty(t *testing.T) {
 	}
 	if has("TEST_DROP_VAR=") {
 		t.Fatalf("expected empty override to remove TEST_DROP_VAR")
+	}
+	if has("CC_BRIDGE_ADMIN_TOKEN=") {
+		t.Fatalf("expected CC_BRIDGE_ADMIN_TOKEN to be stripped from child env")
 	}
 }
 

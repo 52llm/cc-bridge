@@ -17,6 +17,9 @@ func BuildEnv(extra map[string]string) []string {
 			merged[k] = v
 		}
 	}
+	// Never leak the daemon's admin IPC token into child harness/hook processes;
+	// per-turn scoped or admin tokens are explicitly passed via CC_BRIDGE_TOKEN.
+	delete(merged, "CC_BRIDGE_ADMIN_TOKEN")
 	if merged["PATH"] == "" {
 		merged["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	}
